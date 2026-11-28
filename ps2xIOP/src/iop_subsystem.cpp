@@ -194,6 +194,19 @@ namespace ps2x::iop
         m_impl->rebuildRoutes();
     }
 
+    namespace
+    {
+        bool criHleDefault()
+        {
+            static const bool on = []
+            {
+                const char *value = std::getenv("PS2X_IOP_CRI_PHYSICAL");
+                return value == nullptr || value[0] != '1';
+            }();
+            return on;
+        }
+    }
+
     ModuleLoadResult IopSubsystem::loadModule(std::string_view path, const void *arguments, uint32_t argumentSize)
     {
         const ParsedPs2Path parsed = parsePs2Path(path);
@@ -229,6 +242,17 @@ namespace ps2x::iop
             if (dot != std::string::npos)
                 leaf.resize(dot);
             hleOnly = skipList.find("," + leaf + ",") != std::string::npos;
+        }
+        // CRI_ADXI.IRX is served by the HLE stand-in (modules/cri_dtx.cpp) unless PS2X_IOP_CRI_PHYSICAL=1: the real
+        // IRX plays the same audio but its threads cost ~0.7 M IOP instructions per second and its SPU2 voices keep
+        // the renderer busy (a Vita measurement: IOP worker 21 % vs 11 % of a core, +270 ms per 5 s of IOP work on
+        // the game thread, 2-4 fps lost in battle voice bursts).
+        if (!hleOnly && criHleDefault())
+        {
+            std::string upper(path);
+            for (char &c : upper)
+                c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+            hleOnly = upper.find("CRI_ADXI") != std::string::npos;
         }
         if (parsed.device != Ps2PathDevice::Rom0 && !hleOnly)
         {
