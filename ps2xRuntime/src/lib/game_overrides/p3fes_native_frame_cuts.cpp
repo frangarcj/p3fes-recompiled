@@ -1443,8 +1443,73 @@ namespace p3fes_native_frame_cuts
                     {
                         ++printed;
                         std::fprintf(stderr, "[p3fes-cuts] adxt state obj=%u %d->%d (tick %u)\n", i, last[i], now, tick);
+                        // P3FES_ADX_DIAG=2: dump the ADXT object, its stream (obj+8) and the SJD (obj+4) at every change,
+                        // to see why a stream ends (voice investigation).
+                        static const bool dumpObjects = [] { const char *v = std::getenv("P3FES_ADX_DIAG"); return v && v[0] == '2'; }();
+                        if (dumpObjects && now >= 1)
+                        {
+                            const auto dump = [&](const char *what, uint32_t base, uint32_t bytes) {
+                                if (base == 0u || base + bytes > PS2_RAM_SIZE)
+                                    return;
+                                std::fprintf(stderr, "[adx-diag] obj=%u %s @%08X:", i, what, base);
+                                for (uint32_t w = 0u; w < bytes; w += 4u)
+                                    std::fprintf(stderr, "%s%08X", (w % 32u) == 0u ? "\n   " : " ", r32(rdram, base + w));
+                                std::fprintf(stderr, "\n");
+                            };
+                            dump("adxt", o, kAdxtStride);
+                            dump("stm", r32(rdram, o + 8u), 0x80u);
+                            dump("sjd", r32(rdram, o + 4u), 0x80u);
+                            {
+                                const uint32_t sjd = r32(rdram, o + 4u);
+                                if (sjd != 0u && sjd + 0x14u <= PS2_RAM_SIZE)
+                                {
+                                    for (uint32_t k = 0u; k < 3u; ++k)
+                                    {
+                                        const uint32_t sj = r32(rdram, sjd + 8u + 4u * k);
+                                        dump("sjd-sj", sj, 0x40u);
+                                        const uint32_t inner = sj ? r32(rdram, sj + 4u) : 0u;
+                                        dump("sj-inner", inner, 0x40u);
+                                    }
+                                }
+                            }
+                        }
                     }
                     last[i] = now;
+                    // P3FES_ADX_DIAG=3: also a short line for every object in state 2 every 8 ticks (progress of a stream)
+                    static const bool progress = [] { const char *v = std::getenv("P3FES_ADX_DIAG"); return v && v[0] == '3'; }();
+                    if (progress && now == 2 && (tick % 8u) == 0u && printed < 400u)
+                    {
+                        ++printed;
+                        const uint32_t stm = r32(rdram, o + 8u), sjd = r32(rdram, o + 4u);
+                        const uint32_t sjl = sjd ? r32(rdram, sjd + 0x0Cu) : 0u;
+                        if (i == 1u && tick % 64u == 0u)
+                        {
+                            // the 16 SJX slots (0x14 bytes each, at 0x7B1AD0) and the first DTX objects
+                            std::fprintf(stderr, "[adx-diag] sjx slots @7B1AD0:");
+                            for (uint32_t w = 0u; w < 0x140u; w += 4u)
+                                std::fprintf(stderr, "%s%08X", (w % 20u) == 0u ? "\n   " : " ", r32(rdram, 0x7B1AD0u + w));
+                            for (uint32_t k = 0u; k < 4u; ++k)
+                            {
+                                const uint32_t lo = r32(rdram, 0x7B1AD0u + 0x14u * (k + 2u) + 4u);
+                                std::fprintf(stderr, "\n[adx-diag] sjx local #%u @%08X:", k + 2u, lo);
+                                for (uint32_t w = 0u; w < 0x60u && lo != 0u && lo + w + 4u <= PS2_RAM_SIZE; w += 4u)
+                                    std::fprintf(stderr, "%s%08X", (w % 32u) == 0u ? "\n   " : " ", r32(rdram, lo + w));
+                            }
+                            std::fprintf(stderr, "\n[adx-diag] dtx slots @7A1160:");
+                            for (uint32_t w = 0u; w < 0x88u; w += 4u)
+                                std::fprintf(stderr, "%s%08X", (w % 0x44u) == 0u ? "\n   " : " ", r32(rdram, 0x7A1160u + w));
+                            std::fprintf(stderr, "\n");
+                        }
+                        std::fprintf(stderr,
+                                     "[adx-diag] tick %u obj=%u stm[stat=%u sct=%u/%u] sjd[%08X %08X %08X %08X] outL[%08X %08X %08X %08X %08X %08X]\n",
+                                     tick, i, stm ? r8(rdram, stm + 1u) : 99u, stm ? r32(rdram, stm + 0x24u) : 0u,
+                                     stm ? r32(rdram, stm + 0x10u) : 0u, sjd ? r32(rdram, sjd + 0x14u) : 0u,
+                                     sjd ? r32(rdram, sjd + 0x18u) : 0u, sjd ? r32(rdram, sjd + 0x38u) : 0u,
+                                     sjd ? r32(rdram, sjd + 0x3Cu) : 0u, sjl ? r32(rdram, sjl + 0x0Cu) : 0u,
+                                     sjl ? r32(rdram, sjl + 0x10u) : 0u, sjl ? r32(rdram, sjl + 0x14u) : 0u,
+                                     sjl ? r32(rdram, sjl + 0x18u) : 0u, sjl ? r32(rdram, sjl + 0x1Cu) : 0u,
+                                     sjl ? r32(rdram, sjl + 0x20u) : 0u);
+                    }
                 }
             }
             const AdxBusy busy = adxServerBusy(rdram, dtxAllocated);

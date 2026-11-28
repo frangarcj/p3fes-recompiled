@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <unordered_map>
@@ -454,6 +455,58 @@ namespace p3fes_native_bgm_hooks
             callOriginal(kAdxSetOutputVolume, rdram, ctx, runtime);
         }
 
+        // P3FES_ADX_DIAG=1: log-only wrappers on the guest ADX entry points that start a voice / SFX stream, so a run
+        // shows which ADX / AFS file the game asks for and when (voice investigation). They call the original
+        // unchanged. Nothing is installed without the switch.
+        uint32_t g_diagLines = 0u;
+
+        template <uint32_t Address>
+        void adxDiagHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            if (!ctx)
+                return;
+            if (g_diagLines < 4000u)
+            {
+                ++g_diagLines;
+                char args[256];
+                int n = std::snprintf(args, sizeof(args), "a0=%08X a1=%08X a2=%08X a3=%08X", GPR_U32(ctx, 4),
+                                      GPR_U32(ctx, 5), GPR_U32(ctx, 6), GPR_U32(ctx, 7));
+                std::string strings;
+                for (uint32_t r = 4u; r <= 7u; ++r)
+                {
+                    const uint32_t v = GPR_U32(ctx, r);
+                    if (v >= 0x00100000u && v < PS2_RAM_SIZE)
+                    {
+                        const std::string text = readGuestString(rdram, v);
+                        if (text.size() >= 3u)
+                            strings += " a" + std::to_string(r - 4u) + "=\"" + text + "\"";
+                    }
+                }
+                (void)n;
+                std::fprintf(stderr, "[adx-diag] %08X %s%s ra=%08X\n", Address, args, strings.c_str(), GPR_U32(ctx, 31));
+            }
+            callOriginal(Address, rdram, ctx, runtime);
+        }
+
+        struct DiagSpec
+        {
+            uint32_t address;
+            GuestFunction wrapper;
+        };
+
+        constexpr DiagSpec kDiagHooks[] = {
+            {0x00534010u, &adxDiagHook<0x00534010u>}, // ACSSND_Start
+            {0x00534C98u, &adxDiagHook<0x00534C98u>}, // ACSSVR_CreatSnd
+            {0x0053F458u, &adxDiagHook<0x0053F458u>}, // adxt_StartAfsLp
+            {0x0053F358u, &adxDiagHook<0x0053F358u>}, // adxt_StartFnameRangeLp
+            {0x0053F178u, &adxDiagHook<0x0053F178u>}, // adxt_StartSeamless
+            {0x00548520u, &adxDiagHook<0x00548520u>}, // adxt_StartSj
+            {0x0053CCC0u, &adxDiagHook<0x0053CCC0u>}, // adxf_OpenAfs
+            {0x0053C958u, &adxDiagHook<0x0053C958u>}, // adxf_Open
+            {0x0053BC38u, &adxDiagHook<0x0053BC38u>}, // adxf_LoadPtNwEx
+            {0x0053BD10u, &adxDiagHook<0x0053BD10u>}, // adxf_LoadPtFromAfsNwEx
+        };
+
         struct HookSpec
         {
             uint32_t address;
@@ -477,6 +530,18 @@ namespace p3fes_native_bgm_hooks
     bool install(PS2Runtime &runtime)
     {
         bool allInstalled = true;
+        if (const char *diag = std::getenv("P3FES_ADX_DIAG"); diag && *diag && *diag != '0')
+        {
+            for (const DiagSpec &spec : kDiagHooks)
+            {
+                GuestFunction current = runtime.lookupFunction(spec.address);
+                if (!current || current == spec.wrapper)
+                    continue;
+                g_originals[spec.address] = current;
+                runtime.replaceFunction(spec.address, spec.wrapper);
+            }
+            std::fprintf(stderr, "[adx-diag] hooks installed (P3FES_ADX_DIAG)\n");
+        }
         for (const HookSpec &spec : kHooks)
         {
             GuestFunction current = runtime.lookupFunction(spec.address);
