@@ -353,7 +353,14 @@ bool renderHostFrame()
         const char *value = std::getenv("P3FES_MOVIE_TEST_SKIP_SECONDS");
         return value ? std::clamp(std::atof(value), 0.0, 60.0) : 0.0;
     }();
+    // P3FES_MOVIE_TEST_SKIP_UNTIL=<s>: the harness skip above only applies while the process is younger than <s> seconds
+    // (lets a test cut the boot movies but play the story movies for real). Unset = always, as before.
+    static const double skipUntilSeconds = [] {
+        const char *value = std::getenv("P3FES_MOVIE_TEST_SKIP_UNTIL");
+        return value ? std::clamp(std::atof(value), 0.0, 3600.0) : 0.0;
+    }();
     if (g_firstFrame && testSkipSeconds > 0.0 &&
+        (skipUntilSeconds <= 0.0 || now < static_cast<uint64_t>(skipUntilSeconds * 1000000.0)) &&
         now - g_firstFrame >= static_cast<uint64_t>(testSkipSeconds * 1000000.0))
     {
         std::fprintf(stderr, "[native-movie] test harness skip\n");
