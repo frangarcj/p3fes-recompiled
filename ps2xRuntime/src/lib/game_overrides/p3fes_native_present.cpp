@@ -417,6 +417,26 @@ uint64_t g_presentedFrames = 0, g_textureUploads = 0, g_textureDeletes = 0;
 uint32_t g_lastFrameDraws = 0, g_lastFrameMeshes = 0, g_lastFrameColorClearsAfterMesh = 0;
 Camera g_lastFrameCamera{};
 
+// Host-side frustum cull of retained meshes (P3FES_HOST_CULL=1 on, =verify counts only; default off until checked on the
+// console). A retained mesh is immutable, so its local box is computed once from the definition; a draw whose 8 box
+// corners all lie outside one side (x, y) of the camera's clip volume, or all behind the camera, cannot touch a pixel and
+// is not sent to the backend. Skinned meshes (bones move the vertices) and transient meshes are never culled. The
+// school entranceway draws ~200 sakura petals per frame, most of them outside the view, at ~68 us of GL work each.
+struct CullBox { float lo[3], hi[3]; bool valid; };
+std::unordered_map<MeshId, CullBox> g_cullBoxes; // host thread only
+Camera g_cullCamera{};
+bool g_cullCameraValid = false;
+uint64_t g_cullTested = 0, g_cullCulled = 0, g_cullFrames = 0, g_extentHist[8] = {};
+int hostCullMode()
+{
+    static const int mode = [] {
+        const char *v = std::getenv("P3FES_HOST_CULL");
+        if (!v || !*v || (v[0] == '0' && !v[1])) return 0;
+        return std::strcmp(v, "verify") == 0 ? 2 : 1;
+    }();
+    return mode;
+}
+
 bool resourceDiagOn()
 {
     static const bool enabled = [] {
@@ -510,6 +530,18 @@ void reportResources()
         g_lastFrameCamera.useMatrices ? 1u : 0u,
         g_lastFrameCamera.position[0], g_lastFrameCamera.position[1], g_lastFrameCamera.position[2],
         g_lastFrameCamera.projection[10], g_lastFrameCamera.projection[11], g_lastFrameCamera.projection[14]);
+    if (hostCullMode())
+        std::fprintf(stderr, "[native-cull] mode=%s per frame: tested=%.1f culled=%.1f\n", hostCullMode() == 2 ? "verify" : "on",
+                     g_cullFrames ? double(g_cullTested) / double(g_cullFrames) : 0.0, g_cullFrames ? double(g_cullCulled) / double(g_cullFrames) : 0.0);
+    if (hostCullMode() == 2)
+    {
+        std::fprintf(stderr, "[native-cull] extent px <1/<2/<4/<8/<16/<64/>=64/n.a. per frame:");
+        for (int i = 0; i < 8; ++i)
+            std::fprintf(stderr, " %.1f", g_cullFrames ? double(g_extentHist[i]) / double(g_cullFrames) : 0.0);
+        std::fprintf(stderr, "\n");
+        for (auto &h : g_extentHist) h = 0;
+    }
+    g_cullTested = g_cullCulled = g_cullFrames = 0;
     frames = g_presentedFrames; uploads = g_textureUploads; last = now;
     const HostTiming &t = g_timing;
     if (t.frames)
@@ -1095,6 +1127,98 @@ bool ensureMesh(MeshId id)
     }
     g_uploaded.insert(id);
     return true;
+}
+
+const CullBox &cullBoxOf(MeshId id)
+{
+    const auto cached = g_cullBoxes.find(id);
+    if (cached != g_cullBoxes.end())
+        return cached->second;
+    CullBox box{{0, 0, 0}, {0, 0, 0}, false};
+    std::shared_ptr<const MeshData> meshPtr;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        const auto found = g_meshDefinitions.find(id);
+        if (found != g_meshDefinitions.end())
+            meshPtr = found->second;
+    }
+    if (!meshPtr)
+        return g_cullBoxes.emplace(id, box).first->second; // retried never: the definition is gone or not yet there
+    const MeshData &mesh = *meshPtr;
+    if (!mesh.skinned && !mesh.vertices.empty())
+    {
+        box.valid = true;
+        for (int c = 0; c < 3; ++c) { box.lo[c] = 1e30f; box.hi[c] = -1e30f; }
+        for (const Vertex &v : mesh.vertices)
+            for (int c = 0; c < 3; ++c)
+            {
+                const float x = v.position[static_cast<size_t>(c)];
+                if (!(x == x) || x > 1e8f || x < -1e8f) { box.valid = false; break; }
+                box.lo[c] = std::min(box.lo[c], x);
+                box.hi[c] = std::max(box.hi[c], x);
+            }
+    }
+    return g_cullBoxes.emplace(id, box).first->second;
+}
+
+// Largest screen extent (in pixels of a 960-wide picture) of the box under the current camera; -1 when a corner is not in front.
+float boxScreenExtent(const CullBox &box, const Matrix4 &model)
+{
+    if (!box.valid || !g_cullCameraValid || !g_cullCamera.useMatrices)
+        return -1.0f;
+    const Matrix4 &view = g_cullCamera.view, &projection = g_cullCamera.projection;
+    float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
+    for (int corner = 0; corner < 8; ++corner)
+    {
+        const float p[3] = {(corner & 1) ? box.hi[0] : box.lo[0], (corner & 2) ? box.hi[1] : box.lo[1], (corner & 4) ? box.hi[2] : box.lo[2]};
+        float w[3], v[3], c[4];
+        for (int r = 0; r < 3; ++r)
+            w[r] = model[static_cast<size_t>(r)] * p[0] + model[static_cast<size_t>(4 + r)] * p[1] + model[static_cast<size_t>(8 + r)] * p[2] + model[static_cast<size_t>(12 + r)];
+        for (int r = 0; r < 3; ++r)
+            v[r] = view[static_cast<size_t>(r)] * w[0] + view[static_cast<size_t>(4 + r)] * w[1] + view[static_cast<size_t>(8 + r)] * w[2] + view[static_cast<size_t>(12 + r)];
+        for (int r = 0; r < 4; ++r)
+            c[r] = projection[static_cast<size_t>(r)] * v[0] + projection[static_cast<size_t>(4 + r)] * v[1] + projection[static_cast<size_t>(8 + r)] * v[2] + projection[static_cast<size_t>(12 + r)];
+        if (!(c[3] > 1.0e-4f))
+            return -1.0f;
+        const float x = c[0] / c[3], y = c[1] / c[3];
+        x0 = std::min(x0, x); x1 = std::max(x1, x); y0 = std::min(y0, y); y1 = std::max(y1, y);
+    }
+    return std::max(x1 - x0, (y1 - y0) * 960.0f / 544.0f) * 0.5f * 960.0f;
+}
+
+// True when the mesh's box under `model` is certainly outside the current camera's x/y clip planes (or behind it).
+bool boxOutsideView(const CullBox &box, const Matrix4 &model)
+{
+    if (!box.valid || !g_cullCameraValid || !g_cullCamera.useMatrices)
+        return false;
+    const Matrix4 &view = g_cullCamera.view, &projection = g_cullCamera.projection;
+    unsigned outAll = 0x3Fu;
+    for (int corner = 0; corner < 8; ++corner)
+    {
+        const float p[3] = {((corner & 1) ? box.hi[0] : box.lo[0]), (corner & 2) ? box.hi[1] : box.lo[1], (corner & 4) ? box.hi[2] : box.lo[2]};
+        float w[3], v[3], c[4];
+        for (int r = 0; r < 3; ++r)
+            w[r] = model[static_cast<size_t>(r)] * p[0] + model[static_cast<size_t>(4 + r)] * p[1] + model[static_cast<size_t>(8 + r)] * p[2] + model[static_cast<size_t>(12 + r)];
+        for (int r = 0; r < 3; ++r)
+            v[r] = view[static_cast<size_t>(r)] * w[0] + view[static_cast<size_t>(4 + r)] * w[1] + view[static_cast<size_t>(8 + r)] * w[2] + view[static_cast<size_t>(12 + r)];
+        for (int r = 0; r < 4; ++r)
+            c[r] = projection[static_cast<size_t>(r)] * v[0] + projection[static_cast<size_t>(4 + r)] * v[1] + projection[static_cast<size_t>(8 + r)] * v[2] + projection[static_cast<size_t>(12 + r)];
+        if (!(c[0] == c[0]) || !(c[1] == c[1]) || !(c[3] == c[3]))
+            return false;
+        const float guard = 0.08f * std::fabs(c[3]) + 1e-3f; // 8 % of w: widescreen/viewport differences never cut a visible draw
+        unsigned out = 0u;
+        if (c[3] <= 0.0f) out |= 0x20u;       // behind the camera
+        if (c[0] < -c[3] - guard) out |= 1u;
+        if (c[0] > c[3] + guard) out |= 2u;
+        if (c[1] < -c[3] - guard) out |= 4u;
+        if (c[1] > c[3] + guard) out |= 8u;
+        // a corner behind the camera has no meaningful x/y side: only the "all behind" bit may combine
+        if (c[3] <= 0.0f) out &= 0x20u;
+        outAll &= out;
+        if (!outAll)
+            return false;
+    }
+    return outAll != 0u;
 }
 
 const TextureDefinition *findHostTexture(std::string_view name)
@@ -2793,6 +2917,8 @@ bool renderHostFrame(void (*overlay)())
     g_lastFrameDraws = static_cast<uint32_t>(frame.draws.size());
     g_lastFrameMeshes = g_lastFrameColorClearsAfterMesh = 0u;
     g_lastFrameCamera = frame.camera;
+    g_cullCameraValid = false;
+    ++g_cullFrames;
     // Two replays of the same list: first only the render-to-texture brackets (before the display
     // frame begins, so the display scene is never split), then everything outside them.
     const auto runDraws = [&](const bool targetPass, size_t rangeBegin = 0u, size_t rangeEnd = static_cast<size_t>(-1)) {
@@ -2810,6 +2936,7 @@ bool renderHostFrame(void (*overlay)())
             if (targetPass)
             {
                 if (inTarget) g_renderer->endTextureTarget();
+                g_cullCameraValid = false;
                 if (target->begin)
                     g_renderer->beginTextureTarget(target->name, static_cast<int>(target->width),
                                                    static_cast<int>(target->height));
@@ -2857,6 +2984,21 @@ bool renderHostFrame(void (*overlay)())
             }();
             if (!skipped.empty() && std::find(skipped.begin(), skipped.end(), meshId) != skipped.end())
                 continue;
+            if (hostCullMode() && shared && !targetPass)
+            {
+                ++g_cullTested;
+                if (hostCullMode() == 2)
+                {
+                    const float e = boxScreenExtent(cullBoxOf(meshId), shared->model);
+                    ++g_extentHist[e < 0 ? 7 : e < 1 ? 0 : e < 2 ? 1 : e < 4 ? 2 : e < 8 ? 3 : e < 16 ? 4 : e < 64 ? 5 : 6];
+                }
+                if (boxOutsideView(cullBoxOf(meshId), shared->model))
+                {
+                    ++g_cullCulled;
+                    if (hostCullMode() == 1)
+                        continue;
+                }
+            }
             if (timing) ++g_timing.meshDraws;
             const bool meshReady = ensureMesh(meshId);
             const uint64_t meshEnsuredUs = timing ? nowUs() : 0u;
@@ -3003,6 +3145,8 @@ bool renderHostFrame(void (*overlay)())
 #endif
             g_renderer->setCamera(camera->camera);
             g_lastFrameCamera = camera->camera;
+            g_cullCamera = camera->camera;
+            g_cullCameraValid = true;
         }
         if (timing && !targetPass)
         {
@@ -3035,6 +3179,8 @@ bool renderHostFrame(void (*overlay)())
     const uint64_t beginFrameStartNs = traceFrame ? p3fes_frame_trace::nowNs() : 0u;
 #endif
     g_renderer->beginFrame(frame.camera, frame.clear);
+    g_cullCamera = frame.camera;
+    g_cullCameraValid = true;
     lap(g_timing.beginFrame);
 #if defined(PS2X_P3FES_FRAME_TRACE)
     const uint64_t beginFrameNs = traceFrame
