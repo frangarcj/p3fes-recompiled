@@ -108,6 +108,7 @@ namespace ps2x::iop::detail
             uint32_t sjuni = 0u;       // remote stream joint this link feeds (SJUNI_CreateRmt handle)
             std::deque<Chunk> unplayed; // announced by the EE, not yet handed to the SPU2
             std::deque<Chunk> playing;  // handed to the SPU2, space not yet returned
+            std::deque<Chunk> reclaim;  // space of a renderer that was destroyed or reset, still owed to the EE
             uint64_t pushedBytes = 0u;
             uint64_t returnedBytes = 0u;
         };
@@ -384,6 +385,13 @@ namespace ps2x::iop::detail
                     SjxLink &link = entry.second;
                     if (link.id != 1u)
                         continue;
+                    // Space that was in flight when its renderer went away comes back first (the physical IRX returned
+                    // it on the first block after the next renderer started).
+                    while (!link.reclaim.empty() && answered < maxEntries)
+                    {
+                        emit(link, link.reclaim.front().address, link.reclaim.front().length);
+                        link.reclaim.pop_front();
+                    }
                     const Rna *rna = rnaForSjuniLocked(link.sjuni);
                     if (rna == nullptr || rna->stream < 0 || m_sink == nullptr)
                     {
@@ -416,7 +424,18 @@ namespace ps2x::iop::detail
                 return answered;
             }
 
-            void resetRnaLocked(Rna &rna)
+            // PS2X_DTX_RECLAIM=0 restores the old behaviour (in-flight space of a destroyed renderer is dropped).
+            static bool reclaimEnabled()
+            {
+                static const bool enabled = []
+                {
+                    const char *value = std::getenv("PS2X_DTX_RECLAIM");
+                    return value == nullptr || value[0] != '0';
+                }();
+                return enabled;
+            }
+
+            void resetRnaLocked(Rna &rna, bool returnPending)
             {
                 if (rna.stream >= 0 && m_sink != nullptr)
                     m_sink->reset(static_cast<uint32_t>(rna.stream));
@@ -424,6 +443,14 @@ namespace ps2x::iop::detail
                 {
                     if (SjxLink *link = linkForSjuniLocked(rna.sjuni[c]))
                     {
+                        // The EE-side joint only regains space the IOP gives back: whatever it had sent and the
+                        // renderer never finished with must be returned, or every restart leaks ring space until the
+                        // joint has none left and a longer stream never gets going.
+                        if (returnPending)
+                        {
+                            link->reclaim.insert(link->reclaim.end(), link->playing.begin(), link->playing.end());
+                            link->reclaim.insert(link->reclaim.end(), link->unplayed.begin(), link->unplayed.end());
+                        }
                         link->unplayed.clear();
                         link->playing.clear();
                         link->pushedBytes = 0u;
@@ -522,7 +549,7 @@ namespace ps2x::iop::detail
                         const auto rna = m_rna.find(send[0]);
                         if (rna != m_rna.end())
                         {
-                            resetRnaLocked(rna->second);
+                            resetRnaLocked(rna->second, reclaimEnabled());
                             m_rna.erase(rna);
                         }
                     }
@@ -531,7 +558,7 @@ namespace ps2x::iop::detail
                     // The EE emptied a joint (ADXRNA stop): whatever was queued for its renderer is stale.
                     if (sendWords >= 1u)
                         if (Rna *rna = rnaForSjuniLocked(send[0]))
-                            resetRnaLocked(*rna);
+                            resetRnaLocked(*rna, false); // never seen on the wire; the EE resets its own side
                     break;
                 case kUrpcSjCreateRingBuf:
                 case kUrpcSjCreateMemory:
