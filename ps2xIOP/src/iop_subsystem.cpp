@@ -50,8 +50,19 @@ namespace ps2x::iop
             moduleManager.setServiceModuleKeys(std::move(keys));
         }
 
+        // serviceActive() builds module-name strings; the SIF DMA hook asks it for every service on every transfer
+        // (a DTX stream is ~1200 transfers a second). Module state only changes through load/stop/reset, each of which
+        // ends in rebuildRoutes(), so the answer is cached there.
+        void refreshActiveFlags()
+        {
+            activeFlags.assign(coreServices.size(), 0u);
+            for (size_t i = 0; i < coreServices.size(); ++i)
+                activeFlags[i] = coreServices[i] && serviceActive(*coreServices[i]) ? 1u : 0u;
+        }
+
         void rebuildRoutes()
         {
+            refreshActiveFlags();
             routes.clear();
             lastError.clear();
             for (const auto &service : coreServices)
@@ -131,6 +142,7 @@ namespace ps2x::iop
         static constexpr uint64_t kOwnerGraceCycles = 36864000ull * 20ull; // 20 IOP seconds
         std::unordered_map<const detail::IopService *, uint64_t> physicalSince;
         std::unordered_set<uint32_t> emulatorGaveUp;
+        std::vector<uint8_t> activeFlags;
         IopHost &host;
         detail::ServiceList coreServices;
         std::unordered_map<uint32_t, detail::IopService *> routes;
@@ -449,14 +461,25 @@ namespace ps2x::iop
                 std::fprintf(stderr, "\n");
             }
         }
-        for (auto &service : m_impl->coreServices)
+        for (size_t i = 0; i < m_impl->coreServices.size(); ++i)
         {
-            if (service && m_impl->serviceActive(*service))
-            {
-                service->onSifTransfer(transfer);
-            }
+            if (m_impl->activeFlags[i])
+                m_impl->coreServices[i]->onSifTransfer(transfer);
         }
         m_impl->emulator.onSifTransfer(transfer);
+    }
+
+    bool IopSubsystem::consumesSifTransfer(uint32_t destination, uint32_t size) const
+    {
+        static const bool copyAll = std::getenv("PS2X_SIF_COPY_ALL") != nullptr;
+        if (copyAll)
+            return false;
+        for (size_t i = 0; i < m_impl->coreServices.size(); ++i)
+        {
+            if (m_impl->activeFlags[i] && m_impl->coreServices[i]->consumesSifTransfer(destination, size))
+                return true;
+        }
+        return false;
     }
 
     uint32_t IopSubsystem::allocateMemory(uint32_t size, uint32_t alignment)

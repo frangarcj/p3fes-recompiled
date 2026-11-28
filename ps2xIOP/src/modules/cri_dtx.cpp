@@ -75,6 +75,7 @@ namespace ps2x::iop::detail
         constexpr uint32_t kReturnGranularity = 0x40u; // bytes; the physical IRX returned 0x400-byte pieces
         constexpr uint32_t kMaxRnaChannels = 2u;
 
+        constexpr uint32_t kMaxBlockBytes = 0x1000u; // the EE's DTX blocks are 0x880; anything larger is not answered
         constexpr uint32_t kBlockHeaderBytes = 0x40u;
         constexpr uint32_t kBlockEntryOffset = 0x10u;
         constexpr uint32_t kBlockEntryBytes = 0x10u;
@@ -244,17 +245,33 @@ namespace ps2x::iop::detail
                 if (channel == nullptr)
                     return;
 
-                std::vector<uint32_t> block(channel->size / sizeof(uint32_t), 0u);
-                if (!m_host.readGuest(transfer.sourceAddress, block.data(), channel->size))
+                // Only the words the EE's block carries are read (count, entries, counter), into uninitialised stack
+                // arrays: the whole 2 KB block used to be copied twice and zero-filled twice per exchange, ~600
+                // exchanges a second while a stream plays, on memory that is cold in the cache.
+                const uint32_t blockBytes = channel->size;
+                if (blockBytes > kMaxBlockBytes || (blockBytes % sizeof(uint32_t)) != 0u ||
+                    blockBytes < kBlockHeaderBytes + kBlockEntryOffset + kBlockEntryBytes)
+                    return;
+                const uint32_t blockWords = blockBytes / sizeof(uint32_t);
+                uint32_t block[kMaxBlockBytes / sizeof(uint32_t)];
+                if (!m_host.readGuest(transfer.sourceAddress, &block[0], sizeof(uint32_t)))
+                    return;
+                const uint32_t maxEntries = (blockBytes - kBlockHeaderBytes - kBlockEntryOffset) / kBlockEntryBytes;
+                const uint32_t entryCount = std::min<uint32_t>(block[0], maxEntries);
+                const uint32_t entryBytes = entryCount * kBlockEntryBytes;
+                if (!m_host.readGuest(transfer.sourceAddress + sizeof(uint32_t), &block[1],
+                                      kBlockEntryOffset - sizeof(uint32_t) + entryBytes))
+                    return;
+                uint32_t counterIn = 0u;
+                if (!m_host.readGuest(transfer.sourceAddress + blockBytes - sizeof(uint32_t), &counterIn, sizeof(counterIn)))
                     return;
                 ++m_blockCount;
 
-                const uint32_t maxEntries = (channel->size - kBlockHeaderBytes - kBlockEntryOffset) / kBlockEntryBytes;
-                const uint32_t entryCount = std::min<uint32_t>(block[0], maxEntries);
                 for (uint32_t i = 0u; i < entryCount; ++i)
                     parseEntryLocked(&block[(kBlockEntryOffset + i * kBlockEntryBytes) / sizeof(uint32_t)]);
 
-                std::vector<uint32_t> answer(block.size(), 0u);
+                uint32_t answer[kMaxBlockBytes / sizeof(uint32_t)];
+                std::memset(answer, 0, blockBytes);
                 uint32_t answered = 0u;
                 // Only the SJX channel has a receive callback that understands "space returned" entries.
                 if (channel->index == 0u)
@@ -265,9 +282,22 @@ namespace ps2x::iop::detail
                 answer[0] = answered;
                 // The EE waits until the counter in its buffer is greater than the one it sent (observed: sent N,
                 // physical IRX answers N + 1).
-                const uint32_t counterIndex = static_cast<uint32_t>(block.size()) - 1u;
-                answer[counterIndex] = block[counterIndex] + 1u;
-                (void)m_host.writeGuest(channel->eeBuffer, answer.data(), channel->size);
+                answer[blockWords - 1u] = counterIn + 1u;
+                (void)m_host.writeGuest(channel->eeBuffer, answer, blockBytes);
+            }
+
+            // True for the control blocks of a DTX channel this service has created: it answers them from the EE's
+            // copy of the block, nothing reads the IOP RAM copy, so the SIF DMA does not need to write it.
+            [[nodiscard]] bool consumesSifTransfer(uint32_t destination, uint32_t size) const override
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                for (const auto &entry : m_channels)
+                {
+                    if (entry.second.iopBuffer == destination && entry.second.size == size)
+                        return size <= kMaxBlockBytes && (size % sizeof(uint32_t)) == 0u &&
+                               size >= kBlockHeaderBytes + kBlockEntryOffset + kBlockEntryBytes;
+                }
+                return false;
             }
 
             void appendDebugMetrics(std::vector<DebugMetric> &metrics) const override
@@ -437,7 +467,7 @@ namespace ps2x::iop::detail
             }
 
             // Writes the "space returned" entries for everything the SPU2 has played since the last block.
-            uint32_t returnSpaceLocked(std::vector<uint32_t> &answer, uint32_t maxEntries)
+            uint32_t returnSpaceLocked(uint32_t *answer, uint32_t maxEntries)
             {
                 uint32_t answered = 0u;
                 const auto emit = [&](const SjxLink &link, uint32_t address, uint32_t length)

@@ -57,6 +57,15 @@ namespace ps2x::iop::detail
             (void)transfer;
         }
 
+        // True when an EE -> IOP SIF DMA to [destination, destination + size) is answered from the EE's copy of the data,
+        // so the copy into IOP RAM can be skipped (nothing, HLE or IOP code, reads that RAM). Default: copy.
+        [[nodiscard]] virtual bool consumesSifTransfer(uint32_t destination, uint32_t size) const
+        {
+            (void)destination;
+            (void)size;
+            return false;
+        }
+
         virtual void appendDebugMetrics(std::vector<DebugMetric> &metrics) const
         {
             (void)metrics;
