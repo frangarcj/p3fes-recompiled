@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -68,6 +69,8 @@ namespace ps2x::iop::detail
         constexpr uint32_t kUrpcSjReset = 0x25u;         // SJRMT_Reset 0x5640D8: {sj handle}
 
         constexpr uint32_t kRnaCmdSampleRate = 4u; // RNA command entry {4, rna handle, sample rate, 0}
+        constexpr uint32_t kRnaCmdVolume = 5u;     // {5, rna handle, 0, gain * 256} (ADXRNA_SetOutVol; 0xB5 = 0.707 = BGM default)
+        constexpr uint32_t kRnaCmdPan = 9u;        // {9, rna handle, channel, pan -15..15} (ADXRNA_SetOutPan)
         constexpr uint32_t kDefaultSampleRate = 48000u;
         constexpr uint32_t kReturnGranularity = 0x40u; // bytes; the physical IRX returned 0x400-byte pieces
         constexpr uint32_t kMaxRnaChannels = 2u;
@@ -120,7 +123,37 @@ namespace ps2x::iop::detail
             std::array<uint32_t, kMaxRnaChannels> sjuni{};
             uint32_t sampleRate = kDefaultSampleRate;
             int stream = -1; // SPU2 PCM stream, -1 when none was free
+            // Per input channel pan, -15 (left) .. +15 (right). Until the EE sets one: a mono renderer plays centred,
+            // a stereo one has channel 0 hard left and channel 1 hard right (what the EE then sends anyway).
+            std::array<int32_t, kMaxRnaChannels> pan{};
+            bool panSet = false;
+            float volume = 1.0f; // linear, from cmd 5 (1.0 until the EE sets one)
         };
+
+        // PS2X_DTX_PAN=0 plays every renderer at unity on both sides (the behaviour before the pan law was added).
+        bool panLawEnabled()
+        {
+            static const bool on = []
+            {
+                const char *value = std::getenv("PS2X_DTX_PAN");
+                return value == nullptr || value[0] != '0';
+            }();
+            return on;
+        }
+
+        // Measured against the physical CRI_ADXI.IRX (taps of both on the Mac, same scene, sample-aligned): it writes no
+        // SPU2 volume register for pan or volume, it scales the PCM in software before the SPU2 gets it. A BGM stream
+        // that the EE sets to volume 0xB5 comes out at exactly 0.707 of the unattenuated one (correlation 1.00), and its
+        // fade-out ramp (0xB1 down to 0 in 31 steps) fades the same way; a stream that never gets a volume command (the
+        // movie, voices) is at 1.0. Pan: the EE only ever sends -15 for channel 0 and +15 for channel 1 (hard left /
+        // hard right, i.e. plain routing); a constant-power law matches both ends. A mono stream with no pan command
+        // plays at unity on both sides (a mono battle voice measured 0.85..0.96 of the old unity output, not 0.707).
+        void panGains(int32_t pan, float &left, float &right)
+        {
+            const float angle = (static_cast<float>(std::clamp(pan, -15, 15)) + 15.0f) / 30.0f * 1.57079632679f;
+            left = std::cos(angle);
+            right = std::sin(angle);
+        }
 
         class CriDtxService final : public IopService
         {
@@ -297,6 +330,13 @@ namespace ps2x::iop::detail
                 {
                     if ((entry[0] & 0xFFFFu) == kRnaCmdSampleRate && entry[2] >= 4000u && entry[2] <= 192000u)
                         rna->second.sampleRate = entry[2];
+                    if ((entry[0] & 0xFFFFu) == kRnaCmdVolume)
+                        rna->second.volume = std::min(static_cast<float>(entry[3]), 512.0f) / 256.0f;
+                    if ((entry[0] & 0xFFFFu) == kRnaCmdPan && entry[2] < kMaxRnaChannels)
+                    {
+                        rna->second.pan[entry[2]] = static_cast<int32_t>(entry[3]);
+                        rna->second.panSet = true;
+                    }
                     static const bool logCommands = std::getenv("PS2X_DTX_LOG") != nullptr;
                     if (logCommands)
                         std::fprintf(stderr, "[CRI_DTX] rna=%08x cmd=%u args=%08x,%08x\n", entry[1], entry[0] & 0xFFFFu,
@@ -343,10 +383,40 @@ namespace ps2x::iop::detail
                         std::vector<int16_t> stereo(static_cast<size_t>(frames) * 2u, 0);
                         if (readable)
                         {
-                            for (uint32_t f = 0u; f < frames; ++f)
+                            if (panLawEnabled())
                             {
-                                stereo[f * 2u] = channelPcm[0][f];
-                                stereo[f * 2u + 1u] = rna.channels > 1u ? channelPcm[1][f] : channelPcm[0][f];
+                                float gl[kMaxRnaChannels] = {}, gr[kMaxRnaChannels] = {};
+                                for (uint32_t c = 0u; c < rna.channels; ++c)
+                                {
+                                    if (rna.channels == 1u && !rna.panSet)
+                                    {
+                                        gl[c] = gr[c] = rna.volume;
+                                        continue;
+                                    }
+                                    const int32_t pan = rna.panSet ? rna.pan[c] : (c == 0u ? -15 : 15);
+                                    panGains(pan, gl[c], gr[c]);
+                                    gl[c] *= rna.volume;
+                                    gr[c] *= rna.volume;
+                                }
+                                for (uint32_t f = 0u; f < frames; ++f)
+                                {
+                                    float l = 0.0f, r = 0.0f;
+                                    for (uint32_t c = 0u; c < rna.channels; ++c)
+                                    {
+                                        l += static_cast<float>(channelPcm[c][f]) * gl[c];
+                                        r += static_cast<float>(channelPcm[c][f]) * gr[c];
+                                    }
+                                    stereo[f * 2u] = static_cast<int16_t>(std::clamp(std::lrintf(l), -32768L, 32767L));
+                                    stereo[f * 2u + 1u] = static_cast<int16_t>(std::clamp(std::lrintf(r), -32768L, 32767L));
+                                }
+                            }
+                            else
+                            {
+                                for (uint32_t f = 0u; f < frames; ++f)
+                                {
+                                    stereo[f * 2u] = channelPcm[0][f];
+                                    stereo[f * 2u + 1u] = rna.channels > 1u ? channelPcm[1][f] : channelPcm[0][f];
+                                }
                             }
                         }
                         // Unreadable memory plays as silence of the same length so the pacing is unchanged.
