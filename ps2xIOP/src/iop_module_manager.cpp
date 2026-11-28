@@ -156,6 +156,15 @@ namespace ps2x::iop::detail
                                return found != m_loadedKeyReferences.end() && found->second != 0u; });
     }
 
+    bool IopModuleManager::isPhysicallyLoaded(std::span<const std::string_view> aliases) const
+    {
+        return std::any_of(aliases.begin(), aliases.end(), [&](std::string_view alias)
+                           {
+                               const std::string key = ps2PathLeafKey(alias);
+                               return std::any_of(m_records.begin(), m_records.end(), [&](const auto &entry)
+                                                  { return entry.second.physical && entry.second.key == key; }); });
+    }
+
     bool IopModuleManager::recognizes(std::string_view path) const
     {
         const std::string key = ps2PathLeafKey(path);

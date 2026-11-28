@@ -26,6 +26,8 @@ namespace ps2x::iop::detail
         void observePhysicalStop(int32_t moduleId);
 
         [[nodiscard]] bool isLoaded(std::span<const std::string_view> aliases) const;
+        // True when one of the aliases is backed by a physical IRX (not only by an HLE stand-in).
+        [[nodiscard]] bool isPhysicallyLoaded(std::span<const std::string_view> aliases) const;
         [[nodiscard]] bool recognizes(std::string_view path) const;
 
     private:

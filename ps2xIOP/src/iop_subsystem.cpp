@@ -72,6 +72,49 @@ namespace ps2x::iop
             }
         }
 
+        // The service whose HLE route covers `sid`, if its module is active.
+        [[nodiscard]] detail::IopService *routeFor(uint32_t sid) const
+        {
+            const auto route = routes.find(sid);
+            return route != routes.end() ? route->second : nullptr;
+        }
+
+        // PS2X_IOP_RPC_OWNER=0 restores the old routing (HLE answers a SID whenever the physical IRX has not
+        // registered it yet, even while that IRX is loaded). By default a SID whose module is a physical IRX belongs
+        // to that IRX alone: sceSifBindRpc reports "not bound yet" (client->server == 0, the SDK's retry signal)
+        // until the IRX registers the server, and the HLE only takes over if it still has not after kOwnerGrace
+        // IOP cycles (the IRX is then broken, not slow). One SID never has two providers.
+        [[nodiscard]] static bool ownerMode()
+        {
+            static const bool on = []
+            {
+                const char *value = std::getenv("PS2X_IOP_RPC_OWNER");
+                return value == nullptr || value[0] != '0';
+            }();
+            return on;
+        }
+
+        // True while `sid` must be left to the physical IRX (bound or still starting).
+        [[nodiscard]] bool physicallyOwned(uint32_t sid, detail::IopService *service)
+        {
+            if (!service || !ownerMode() || emulatorGaveUp.count(sid))
+                return false;
+            if (!moduleManager.isPhysicallyLoaded(service->moduleAliases()))
+                return false;
+            if (emulator.hasRpcServer(sid))
+                return true;
+            const uint64_t now = emulator.cycles();
+            const auto stamp = physicalSince.try_emplace(service, now).first->second;
+            if (now - stamp > kOwnerGraceCycles)
+            {
+                emulatorGaveUp.insert(sid);
+                host.log(LogLevel::Warning, "[IOP:rpc] physical IRX never registered an RPC server for a SID of '" +
+                                                std::string(service->name()) + "'; the HLE provider takes it over");
+                return false;
+            }
+            return true;
+        }
+
         void recordLoadOutcome(std::string_view path, bool hle)
         {
             constexpr size_t maxOutcomes = 32u;
@@ -85,6 +128,9 @@ namespace ps2x::iop
             host.log(hle ? LogLevel::Info : LogLevel::Warning, message);
         }
 
+        static constexpr uint64_t kOwnerGraceCycles = 36864000ull * 20ull; // 20 IOP seconds
+        std::unordered_map<const detail::IopService *, uint64_t> physicalSince;
+        std::unordered_set<uint32_t> emulatorGaveUp;
         IopHost &host;
         detail::ServiceList coreServices;
         std::unordered_map<uint32_t, detail::IopService *> routes;
@@ -134,6 +180,8 @@ namespace ps2x::iop
         m_impl->moduleManager.reset();
         m_impl->loadOutcomes.clear();
         m_impl->loggedLoadPaths.clear();
+        m_impl->physicalSince.clear();
+        m_impl->emulatorGaveUp.clear();
         for (auto &service : m_impl->coreServices)
         {
             if (service)
@@ -189,6 +237,9 @@ namespace ps2x::iop
             {
                 m_impl->moduleManager.observePhysicalLoad(physical.moduleId, path);
                 m_impl->rebuildRoutes();
+                for (const auto &service : m_impl->coreServices)
+                    if (m_impl->moduleManager.isPhysicallyLoaded(service->moduleAliases()))
+                        m_impl->physicalSince.try_emplace(service.get(), m_impl->emulator.cycles());
                 return physical;
             }
         }
@@ -256,11 +307,13 @@ namespace ps2x::iop
 
     bool IopSubsystem::canBindRpc(uint32_t sid) const noexcept
     {
-        if (m_impl->routes.find(sid) != m_impl->routes.end())
-        {
+        if (m_impl->emulator.hasRpcServer(sid))
             return true;
-        }
-        return m_impl->emulator.hasRpcServer(sid);
+        detail::IopService *service = m_impl->routeFor(sid);
+        if (!service)
+            return false;
+        // The SID belongs to a physical IRX that has not registered it yet: not bound, the guest retries.
+        return !m_impl->physicallyOwned(sid, service);
     }
 
     RpcResult IopSubsystem::handleRpc(const RpcRequest &request)
@@ -313,12 +366,35 @@ namespace ps2x::iop
                          words(request.send).c_str(), request.receive.size, words(request.receive).c_str());
         };
 
+        // Debug aid: PS2X_IOP_RPC_ROUTES=1 logs the provider of every server id on its first call and whenever it
+        // changes (iop = physical IRX, hle = stand-in), with the number of calls the previous provider answered.
+        static const bool routeLog = std::getenv("PS2X_IOP_RPC_ROUTES") != nullptr;
+        static std::map<uint32_t, std::pair<char, uint32_t>> lastProvider;
+        const auto noteProvider = [&](char who)
+        {
+            if (!routeLog)
+                return;
+            auto &entry = lastProvider[request.sid];
+            if (entry.first == who)
+            {
+                ++entry.second;
+                return;
+            }
+            std::fprintf(stderr, "[iop-rpc-route] sid=%08x fn=%x provider=%s (previous %s answered %u calls)\n", request.sid,
+                         request.function, who == 'i' ? "iop" : "hle", entry.first == 0 ? "none" : (entry.first == 'i' ? "iop" : "hle"),
+                         entry.second);
+            entry = {who, 1u};
+        };
+
         RpcResult emulated = m_impl->emulator.handleRpc(request);
         if (emulated.handled || !hle)
         {
+            if (emulated.handled)
+                noteProvider('i');
             traceCall("iop", emulated);
             return emulated;
         }
+        noteProvider('h');
         RpcResult served = hle->handleRpc(request);
         traceCall("hle", served);
         return served;
