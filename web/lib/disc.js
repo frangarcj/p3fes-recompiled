@@ -4,9 +4,10 @@
 import { listIso, fileBlob } from './iso9660.js';
 import { openCvm } from './cvm.js';
 import { parseAdxHeader, wavNameForStem } from './adx.js';
+import { ELF_SHA1, classifyElf } from './elf.js';
 
 export const ELF_NAME = 'SLUS_216.21';
-export const ELF_SHA1 = '3929cd7c02be944f25ec6b924e5f1eab9bc5e9cb';
+export { ELF_SHA1 };
 const CVM_NAMES = ['DATA.CVM', 'BTL.CVM', 'BGM.CVM'];
 
 export class DiscError extends Error {
@@ -77,15 +78,21 @@ function buildDisc(kind, label, blobs) {
   return { kind, label, elf, systemCnf, cvms, lib31 };
 }
 
-/** Read SLUS_216.21 and check its SHA-1. Returns { bytes, sha1 }. */
+/**
+ * Read SLUS_216.21 and check it (see elf.js). Returns { bytes, sha1, codeSha1, status, diffBlocks, totalBlocks } where
+ * status is 'original' (whole-file SHA-1 match) or 'data-modified' (same code, other data: a translated disc).
+ * Throws DiscError 'bad-elf' (another game/region, not an ELF) or 'code-modified' (the code itself was patched).
+ */
 export async function verifyElf(disc) {
   const bytes = new Uint8Array(await disc.elf.arrayBuffer());
-  const digest = new Uint8Array(await crypto.subtle.digest('SHA-1', bytes));
-  const sha1 = [...digest].map((b) => b.toString(16).padStart(2, '0')).join('');
-  if (sha1 !== ELF_SHA1) {
-    throw new DiscError('bad-elf', 'This is not the Persona 3 FES NTSC-U disc (SLUS-21621): the game executable does not match.', { sha1, expected: ELF_SHA1 });
+  const r = await classifyElf(bytes);
+  if (r.status === 'foreign') {
+    throw new DiscError('bad-elf', 'This is not the Persona 3 FES NTSC-U disc (SLUS-21621): the game executable does not match.', { sha1: r.sha1, expected: ELF_SHA1 });
   }
-  return { bytes, sha1 };
+  if (r.status === 'code-modified') {
+    throw new DiscError('code-modified', 'The game executable has modified code; only patches that change data (such as translated text) are supported.', r);
+  }
+  return { bytes, ...r };
 }
 
 /** ADX tracks of BGM.CVM, sorted by path, with exact output WAV sizes. */

@@ -1,7 +1,7 @@
 import { STRINGS, detectLang, saveLang, format } from './lib/i18n.js';
 import { openIsoDisc, openFolderDisc, verifyElf, listBgmTracks, listMovies, DiscError } from './lib/disc.js';
 import { buildPackage } from './lib/pipeline.js';
-import { hasFilePicker, hasServiceWorkerSink, openFileSink, openServiceWorkerSink } from './lib/sink.js';
+import { hasFilePicker, hasServiceWorkerSink, openFileSink, openServiceWorkerSink, SinkError } from './lib/sink.js';
 
 const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
@@ -13,6 +13,13 @@ let running = false;
 let abort = null;
 let lastError = null;      // { key, vars } | { raw }
 let statusState = null;    // for re-rendering on language change
+let elfStatus = 'original'; // 'original' | 'data-modified' (executable of the selected disc)
+let notices = [];          // [{ key, vars }] shown while/after a build
+let skipAbort = null;      // aborting it = "stop converting movies, finish the rest"
+let converterState = null; // { kind: 'loading', mb } | { kind: 'ready', mode } | { kind: 'failed' }
+let lastActivity = 0;      // performance.now() of the last sign of life (progress, bytes, log line)
+let sinkStalled = 0;       // seconds the browser has not taken data (service-worker download), 0 = fine
+let watchdog = 0;
 
 const ZIP_NAME = 'p3fes-vita-data.zip';
 
@@ -30,12 +37,17 @@ function applyLang() {
   document.documentElement.lang = lang;
   for (const el of document.querySelectorAll('[data-i18n]')) el.textContent = t(el.dataset.i18n);
   $('langBtn').textContent = t('langToggle');
-  $('moviesHelp').textContent = t('allMoviesHelp', { n: moviesMod?.EARLY_MOVIES?.length ?? 5 });
+  $('modeAllText').textContent = t('modeAll');
+  $('modeEarlyText').textContent = t('modeEarly', { n: moviesMod?.EARLY_MOVIES?.length ?? 5 });
+  $('moviesHelp').textContent = t({ all: 'modeAllHelp', early: 'modeEarlyHelp', none: 'modeNoneHelp' }[movieMode()]);
+  renderNotices(); renderSide();
   $('startHelp').textContent = useServiceWorker() ? t('startHelpSw') : t('startHelpFile');
   renderStatus();
   renderSteps();
   if (lastError) renderError();
 }
+const movieMode = () => (document.querySelector('input[name="movieMode"]:checked') || { value: 'all' }).value;
+for (const r of document.querySelectorAll('input[name="movieMode"]')) r.addEventListener('change', () => applyLang());
 $('langBtn').addEventListener('click', () => { lang = lang === 'en' ? 'es' : 'en'; saveLang(lang); applyLang(); });
 
 // ---------------------------------------------------------------- helpers
@@ -50,9 +62,10 @@ const useServiceWorker = () => params.get('sink') === 'sw' || !hasFilePicker();
 
 function show(id, on) { $(id).hidden = !on; }
 function logLine(msg, level) {
+  lastActivity = performance.now();
   const pre = $('log');
   const ts = new Date().toLocaleTimeString();
-  pre.textContent += `[${ts}] ${level === 'error' ? 'ERROR ' : ''}${msg}\n`;
+  pre.textContent += `[${ts}] ${level === 'error' ? 'ERROR ' : level === 'warn' ? 'WARNING ' : ''}${msg}\n`;
   const lines = pre.textContent.split('\n');
   if (lines.length > 600) pre.textContent = lines.slice(-500).join('\n');
   pre.scrollTop = pre.scrollHeight;
@@ -69,9 +82,18 @@ function renderStatus() {
 }
 
 function errorKeyFor(e) {
+  if (e instanceof SinkError) {
+    if (e.code === 'no-sw') return { key: 'errNoSink' };
+    if (e.code === 'download-not-started' || e.code === 'sw-timeout') return { key: 'errDownloadNotStarted' };
+    if (e.code === 'download-cancelled') return { key: 'errDownloadCancelled' };
+  }
   if (e instanceof DiscError) {
     if (e.code === 'not-iso') return { key: 'errNotIso' };
     if (e.code === 'bad-elf') return { key: 'errBadElf' };
+    if (e.code === 'code-modified') {
+      const d = e.detail || {};
+      return { key: 'errCodeModified', vars: { n: d.diffBlocks ?? '?', total: d.totalBlocks ?? '?', addr: d.firstDiffAddress ? d.firstDiffAddress.toString(16).toUpperCase() : '?' } };
+    }
     if (e.code === 'missing') return { key: 'errMissing', vars: { name: e.detail } };
     if (e.code === 'no-elf') return { key: 'errNoElf' };
   }
@@ -84,11 +106,14 @@ async function selectDisc(opener) {
   setStatus('', 'checking');
   try {
     const d = await opener();
-    await verifyElf(d);
+    const elf = await verifyElf(d);
+    elfStatus = elf.status;
     const [tracks, movies] = await Promise.all([listBgmTracks(d), listMovies(d)]);
     disc = d;
     discInfo = { tracks: tracks.length, movies: movies.length };
-    statusState = { kind: 'ok', key: 'gameOk', extra: { key: 'gameInfo', vars: { tracks: tracks.length, movies: movies.length } } };
+    statusState = elf.status === 'original'
+      ? { kind: 'ok', key: 'gameOk', extra: { key: 'gameInfo', vars: { tracks: tracks.length, movies: movies.length } } }
+      : { kind: 'warn', key: 'gameModified', extra: { key: 'gameInfo', vars: { tracks: tracks.length, movies: movies.length } } };
     renderStatus();
     show('options', true); show('build', true);
     $('startBtn').focus();
@@ -176,7 +201,7 @@ function renderSteps() {
 function scheduleRender() { if (!raf) raf = requestAnimationFrame(() => { raf = 0; renderProgress(); }); }
 
 function renderProgress() {
-  if (curStep < 0) return;
+  if (curStep < 0 || curStep >= STEP_IDS.length) return;
   const now = performance.now();
   $('stepText').textContent = `${t('stepOf', { i: curStep + 1, n: STEP_IDS.length })}: ${STRINGS[lang].stepNames[STEP_IDS[curStep]]}`;
   let frac = 0, detail = '', eta = NaN;
@@ -192,6 +217,7 @@ function renderProgress() {
       if (rate > 0) eta = (stepInfo.total - stepInfo.done) / rate;
     }
   }
+  if (stepInfo && stepInfo.step === 'movies' && stepInfo.waiting === 'converter') detail = t('moviesWaiting');
   $('barFill').style.width = (frac * 100).toFixed(1) + '%';
   $('bar').setAttribute('aria-valuenow', (frac * 100).toFixed(0));
   $('detailText').textContent = detail;
@@ -210,6 +236,7 @@ function onStep(s) {
 function onProgress(p) {
   stepInfo = p;
   const now = performance.now();
+  lastActivity = now;
   samples.push([now, p.done]);
   if (samples.length > 400) samples.splice(0, samples.length - 300);
   scheduleRender();
@@ -217,9 +244,55 @@ function onProgress(p) {
 function onBytes(n) {
   bytesWritten += n;
   const now = performance.now();
+  lastActivity = now;
   const last = byteSamples[byteSamples.length - 1];
   if (!last || now - last[0] > 250) byteSamples.push([now, bytesWritten]);
   if (byteSamples.length > 200) byteSamples.splice(0, 100);
+}
+
+// ---------------------------------------------------------------- notices, converter status, stall hints
+function addNotice(key, vars) {
+  if (notices.some((n) => n.key === key && JSON.stringify(n.vars) === JSON.stringify(vars))) return;
+  notices.push({ key, vars });
+  renderNotices();
+}
+function renderNotices() {
+  const ul = $('notices');
+  ul.textContent = '';
+  for (const n of notices) { const li = document.createElement('li'); li.textContent = t(n.key, n.vars); ul.appendChild(li); }
+  show('noticeBox', notices.length > 0);
+}
+function renderSide() {
+  const el = $('sideText');
+  if (!converterState) { el.textContent = ''; return; }
+  el.textContent = converterState.kind === 'loading' ? t('converterLoading', { mb: converterState.mb })
+    : converterState.kind === 'ready' ? t('converterReady', { mode: t(converterState.mode === 'mt' ? 'converterModeMt' : 'converterModeSt') })
+    : t('converterFailed');
+}
+function onEvent(ev) {
+  lastActivity = performance.now();
+  if (ev.type === 'elf') {
+    if (ev.status !== 'original') addNotice('noticeModified');
+  } else if (ev.type === 'movies-core') {
+    converterState = { kind: 'loading', mb: (ev.bytes / 1048576).toFixed(1) }; renderSide();
+  } else if (ev.type === 'movies-ready') {
+    converterState = { kind: 'ready', mode: ev.mode }; renderSide();
+  } else if (ev.type === 'movies-stopped') {
+    if (ev.reason === 'unavailable') { converterState = { kind: 'failed' }; renderSide(); addNotice('noticeMoviesUnavailable', { detail: ev.detail || '?' }); }
+    else if (ev.reason === 'user') addNotice('noticeMoviesUser', { n: ev.remaining });
+    else if (ev.reason === 'timeout') addNotice('noticeMoviesTimeout', { n: ev.remaining, detail: ev.detail || '?' });
+    else if (ev.reason === 'failures') addNotice('noticeMoviesFailures', { n: ev.remaining, detail: ev.detail || '?' });
+  }
+}
+// A step that shows no sign of life for 30 s gets an explanation (and, for movies, the way out).
+function checkStall() {
+  const note = $('stallNote');
+  const quiet = (performance.now() - lastActivity) / 1000;
+  if (sinkStalled > 0) { note.textContent = t('stallSink', { s: sinkStalled }); note.hidden = false; return; }
+  if (curStep < 0 || quiet < 30) { note.hidden = true; return; }
+  const id = STEP_IDS[curStep];
+  note.textContent = id === 'movies' ? t('stallMovies', { s: Math.round(quiet) }) : t('stallGeneric', { s: Math.round(quiet), step: STRINGS[lang].stepNames[id] });
+  note.hidden = false;
 }
 
 // ---------------------------------------------------------------- build
@@ -233,10 +306,10 @@ $('startBtn').addEventListener('click', async () => {
   // Open the sink first: showSaveFilePicker needs the click's user activation.
   let sink;
   try {
-    sink = useServiceWorker() ? await openServiceWorkerSink(ZIP_NAME) : await openFileSink(ZIP_NAME);
+    sink = useServiceWorker() ? await openServiceWorkerSink(ZIP_NAME, { onStall: ({ seconds }) => { sinkStalled = seconds; checkStall(); } }) : await openFileSink(ZIP_NAME);
   } catch (e) {
     if (e && e.name === 'AbortError') return;
-    lastError = { key: 'tooOldSw', vars: { msg: e.message } };
+    lastError = e instanceof SinkError ? errorKeyFor(e) : { key: 'tooOldSw', vars: { msg: e.message } };
     show('error', true); renderError();
     return;
   }
@@ -248,20 +321,30 @@ $('startBtn').addEventListener('click', async () => {
   $('log').textContent = ''; $('errLog').textContent = '';
   $('cancelBtn').disabled = false; $('cancelBtn').textContent = t('cancel');
   bytesWritten = 0; byteSamples = []; curStep = -1;
+  notices = []; renderNotices(); converterState = null; renderSide(); sinkStalled = 0;
+  lastActivity = performance.now();
+  clearInterval(watchdog); watchdog = setInterval(checkStall, 2000);
   window.addEventListener('beforeunload', warnUnload);
   await loadMovies();
+  const mode = moviesMod ? movieMode() : 'none';
+  skipAbort = new AbortController();
+  const skipBtn = $('skipMoviesBtn');
+  skipBtn.hidden = mode === 'none'; skipBtn.disabled = false; skipBtn.textContent = t('skipMovies');
   if (moviesMod === false) logLine('Movie module not available; movies will be skipped.', 'error');
   try {
     const summary = await buildPackage({
-      disc, allMovies: $('allMovies').checked, movies: moviesMod || null, sink: sink.writable,
-      signal: abort.signal, onStep, onProgress, onBytes, onLog: logLine,
+      disc, movieMode: mode, movies: moviesMod || null, sink: sink.writable,
+      signal: abort.signal, skipSignal: skipAbort.signal, onStep, onProgress, onBytes, onLog: logLine, onEvent,
     });
     curStep = STEP_IDS.length; renderSteps();
     show('progress', false);
     $('doneSummary').textContent = t('doneSummary', { size: fmtBytes(summary.bytesWritten), tracks: summary.bgm.tracks, movies: summary.movies.converted.length });
     const skipped = summary.movies.failed;
-    $('doneSkipped').hidden = !skipped.length;
+    $('doneSkipped').hidden = !skipped.length && mode !== 'none';
     if (skipped.length) $('doneSkipped').textContent = t('doneSkipped', { list: skipped.join(', ') });
+    else if (mode === 'none') $('doneSkipped').textContent = t('doneNoMovies');
+    $('doneModified').hidden = summary.elf.status === 'original';
+    $('doneModified').textContent = t('doneModified');
     show('done', true);
     logLine(`Finished: ${summary.bytesWritten} bytes.`);
   } catch (e) {
@@ -279,6 +362,8 @@ $('startBtn').addEventListener('click', async () => {
     }
   } finally {
     running = false;
+    clearInterval(watchdog); $('stallNote').hidden = true;
+    $('skipMoviesBtn').hidden = true;
     window.removeEventListener('beforeunload', warnUnload);
   }
 });
@@ -286,6 +371,11 @@ $('startBtn').addEventListener('click', async () => {
 function warnUnload(e) { e.preventDefault(); e.returnValue = ''; }
 function renderError() { $('errText').textContent = t(lastError.key, lastError.vars); }
 
+$('skipMoviesBtn').addEventListener('click', () => {
+  if (!skipAbort || skipAbort.signal.aborted) return;
+  $('skipMoviesBtn').disabled = true; $('skipMoviesBtn').textContent = t('skippingMovies');
+  skipAbort.abort();
+});
 $('cancelBtn').addEventListener('click', () => {
   if (!abort) return;
   $('cancelBtn').disabled = true; $('cancelBtn').textContent = t('cancelling');
@@ -299,5 +389,5 @@ $('againBtn').addEventListener('click', () => {
 if (typeof ReadableStream === 'undefined' || typeof Blob === 'undefined' || !Blob.prototype.slice) {
   statusState = { kind: 'err', key: 'unsupported' };
 }
-loadMovies().then(() => { $('moviesMissing').hidden = !!moviesMod; if (!moviesMod) $('allMovies').disabled = true; applyLang(); });
+loadMovies().then(() => { $('moviesMissing').hidden = !!moviesMod; if (!moviesMod) { for (const r of document.querySelectorAll('input[name="movieMode"]')) { r.checked = r.value === 'none'; r.disabled = r.value !== 'none'; } } applyLang(); });
 applyLang();

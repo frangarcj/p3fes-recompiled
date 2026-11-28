@@ -1363,6 +1363,42 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
     {
         std::cerr << "[ps2xIOP] failed to compute ELF CRC32 for '" << elfPath << "'" << std::endl;
     }
+    // Persona 3 FES (SLUS-21621) with only its data changed, e.g. a fan translation: the recompiled code is the
+    // original's whatever the file holds, so when the code range 0x100008..0x5A1D4C (every recompiled function,
+    // no strings) matches the original byte for byte, identify the ELF as the original so the game's overrides
+    // and ROM0 profile still apply. The data tool (web/lib/elf.js) uses the same range and rejects code patches.
+    {
+        constexpr uint32_t kP3fesElfCrc = 0x9B2AF129u;
+        constexpr uint32_t kP3fesCodeBegin = 0x00100008u;
+        constexpr uint32_t kP3fesCodeEnd = 0x005A1D4Cu;
+        constexpr uint32_t kP3fesCodeCrc = 0x14056C10u;
+        if (elfCrc32Valid && elfCrc32 != kP3fesElfCrc && m_cpuContext.pc >= kP3fesCodeBegin &&
+            m_cpuContext.pc < kP3fesCodeEnd && kP3fesCodeEnd <= PS2_RAM_SIZE)
+        {
+            uint32_t table[256];
+            for (uint32_t i = 0; i < 256u; ++i)
+            {
+                uint32_t v = i;
+                for (uint32_t bit = 0; bit < 8u; ++bit)
+                    v = (v & 1u) ? (0xEDB88320u ^ (v >> 1u)) : (v >> 1u);
+                table[i] = v;
+            }
+            const uint8_t *ram = m_memory.getRDRAM();
+            uint32_t crc = 0xFFFFFFFFu;
+            for (uint32_t a = kP3fesCodeBegin; a < kP3fesCodeEnd; ++a)
+                crc = table[(crc ^ ram[a]) & 0xFFu] ^ (crc >> 8u);
+            crc ^= 0xFFFFFFFFu;
+            if (crc == kP3fesCodeCrc)
+            {
+                std::fprintf(stderr,
+                             "[elf] CRC32 0x%08X: modified SLUS-21621 with original code, data changes are used; "
+                             "identified as 0x%08X\n",
+                             elfCrc32, kP3fesElfCrc);
+                std::fflush(stderr);
+                elfCrc32 = kP3fesElfCrc;
+            }
+        }
+    }
     ps2x::iop::GameIdentity identity;
     identity.elfName = module.name;
     identity.entryPoint = m_cpuContext.pc;
