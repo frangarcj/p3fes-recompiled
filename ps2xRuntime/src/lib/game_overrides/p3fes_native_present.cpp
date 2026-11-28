@@ -411,6 +411,47 @@ std::optional<Frame> g_hostFrame;
 std::vector<const TextureDefinition *> g_hostTextureIndex;
 std::vector<const TextureDefinition *> g_hostTextureList;
 uint32_t g_errors = 0;
+
+// Draws the host thread could not submit, by reason (host thread only). Every drop is logged ("[native-skip]": the
+// first 24 in full, then every 512th) and summarised in the 5-second "[native-skip] totals" line, so a missing object
+// on the console can be told from a draw that never reached the backend.
+enum SkipReason : unsigned { kSkipMeshNoDefinition, kSkipMeshUploadFailed, kSkipTransientTexture, kSkipTransientUpload,
+                             kSkipLinesTexture, kSkipScreenTexture, kSkipReasons };
+const char *const kSkipNames[kSkipReasons] = {"mesh-no-definition", "mesh-upload-failed", "transient-texture-missing",
+                                              "transient-upload-failed", "lines-texture-missing", "screen-texture-missing"};
+uint64_t g_skipCounts[kSkipReasons] = {};
+uint64_t g_skipReported[kSkipReasons] = {};
+uint64_t g_skipLogged = 0;
+
+void noteSkip(SkipReason reason, uint64_t id, const char *detail)
+{
+    ++g_skipCounts[reason];
+    ++g_skipLogged;
+    if (g_skipLogged <= 24u || (g_skipLogged & 511u) == 0u)
+        std::fprintf(stderr, "[native-skip] #%llu %s id=%llX%s%s (total of this kind %llu)\n", static_cast<unsigned long long>(g_skipLogged),
+                     kSkipNames[reason], static_cast<unsigned long long>(id), detail && *detail ? " " : "", detail ? detail : "",
+                     static_cast<unsigned long long>(g_skipCounts[reason]));
+}
+
+void reportSkips()
+{
+    static auto last = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
+    if (std::chrono::duration<double>(now - last).count() < 5.0) return;
+    last = now;
+    bool any = false;
+    for (unsigned i = 0; i < kSkipReasons; ++i)
+        any = any || g_skipCounts[i] != g_skipReported[i];
+    if (!any) return;
+    std::fprintf(stderr, "[native-skip] totals (+ since last report)");
+    for (unsigned i = 0; i < kSkipReasons; ++i)
+    {
+        std::fprintf(stderr, " %s=%llu(+%llu)", kSkipNames[i], static_cast<unsigned long long>(g_skipCounts[i]),
+                     static_cast<unsigned long long>(g_skipCounts[i] - g_skipReported[i]));
+        g_skipReported[i] = g_skipCounts[i];
+    }
+    std::fprintf(stderr, "\n");
+}
 bool g_textureUploadLogged = false;
 bool g_textureUpdateLogged = false;
 uint64_t g_presentedFrames = 0, g_textureUploads = 0, g_textureDeletes = 0;
@@ -506,6 +547,7 @@ void clockCostProbe()
 
 void reportResources()
 {
+    reportSkips();
     if (!resourceDiagOn()) return;
     using Clock = std::chrono::steady_clock;
     static auto last = Clock::now();
@@ -1114,7 +1156,10 @@ bool ensureMesh(MeshId id)
         std::lock_guard<std::mutex> lock(g_mutex);
         const auto found = g_meshDefinitions.find(id);
         if (found == g_meshDefinitions.end())
+        {
+            noteSkip(kSkipMeshNoDefinition, id, "");
             return false;
+        }
         meshPtr = found->second;
     }
     const MeshData &mesh = *meshPtr;
@@ -1123,6 +1168,7 @@ bool ensureMesh(MeshId id)
     {
         if (g_errors++ < 8u)
             std::fprintf(stderr, "[p3fes-native] host mesh upload failed: %s\n", error.c_str());
+        noteSkip(kSkipMeshUploadFailed, id, error.c_str());
         return false;
     }
     g_uploaded.insert(id);
@@ -3060,7 +3106,11 @@ bool renderHostFrame(void (*overlay)())
                 uploaded = g_renderer->uploadMesh(id, transient->mesh, error);
                 if (!uploaded && g_errors++ < 8u)
                     std::fprintf(stderr, "[p3fes-native] transient mesh upload failed: %s\n", error.c_str());
+                if (!uploaded)
+                    noteSkip(kSkipTransientUpload, id, error.c_str());
             }
+            else
+                noteSkip(kSkipTransientTexture, 0u, "");
 #if defined(PS2X_P3FES_FRAME_TRACE)
             if (traceDraw) submitStartNs = p3fes_frame_trace::nowNs();
 #endif
@@ -3079,6 +3129,8 @@ bool renderHostFrame(void (*overlay)())
 #endif
             if (textureReady)
                 g_renderer->drawWorldLines(lines->vertices, lines->model, lines->textureName, lines->state);
+            else
+                noteSkip(kSkipLinesTexture, 0u, lines->textureName.c_str());
             if (timing) ++g_timing.meshDraws;
         }
         else if (const ScreenView screen = screenOf(frame, draw))
@@ -3120,6 +3172,8 @@ bool renderHostFrame(void (*overlay)())
                     g_renderer->drawScreenTriangles(backendVertices(screen), screen->sourceWidth, screen->sourceHeight,
                                                     screen->textureName, screen->state);
             }
+            else
+                noteSkip(kSkipScreenTexture, 0u, screen->textureName.c_str());
             if (timing && !targetPass)
             {
                 const uint64_t doneUs = nowUs();
