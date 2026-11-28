@@ -12,9 +12,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <atomic>
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+extern std::atomic<uint32_t> g_ps2EeSampleCurrent; // ps2_runtime.cpp (PS2X_EE_SAMPLE)
 
 namespace p3fes_native_bgm_hooks
 {
@@ -1089,12 +1092,21 @@ namespace p3fes_native_bgm_hooks
 
         // P3FES_ADX_COUNT=1: pass-through call counters on the guest ADX server chain (where the time of a live ADX
         // stream goes), one line per 5 s: calls per second of each function.
+        // P3FES_ADX_COUNT=2 additionally times every hooked function (inclusive wall time of the call, in us per second).
         constexpr uint32_t kCountAddrs[] = {0x00549EC8u, 0x0054C9D8u, 0x00542F00u, 0x00541B28u, 0x00561138u,
-                                            0x00559D18u, 0x00559938u, 0x00558DD0u, 0x00564510u, 0x0054CE90u};
+                                            0x00559D18u, 0x00559938u, 0x00558DD0u, 0x00564510u, 0x0054CE90u,
+                                            0x00559140u, 0x00506088u, 0x00503500u, 0x00564360u, 0x00564400u,
+                                            0x005420A0u, 0x00560F78u, 0x00542BC8u};
         constexpr size_t kCountN = sizeof(kCountAddrs) / sizeof(kCountAddrs[0]);
         uint64_t g_countCalls[kCountN] = {};
+        uint64_t g_countNs[kCountN] = {};
+        uint64_t g_countInstr[kCountN] = {};
+#if defined(PLATFORM_VITA)
+        extern "C" __attribute__((weak)) int ps2x_vita_pmu_read_fast(uint32_t *instr, uint32_t *cycles);
+#endif
         GuestFunction g_countOrig[kCountN] = {};
         std::chrono::steady_clock::time_point g_countStart{};
+        bool g_countTime = false;
 
         template <size_t I>
         void adxCountHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -1108,17 +1120,53 @@ namespace p3fes_native_bgm_hooks
                 const double sec = std::chrono::duration<double>(now - g_countStart).count();
                 if (sec >= 5.0)
                 {
-                    std::string line = "[adx-count]";
-                    char buf[48];
+                    std::string line = g_countTime ? "[adx-time]" : "[adx-count]";
+                    char buf[64];
                     for (size_t k = 0u; k < kCountN; ++k)
                     {
-                        std::snprintf(buf, sizeof(buf), " %X:%.0f/s", kCountAddrs[k], static_cast<double>(g_countCalls[k]) / sec);
+                        if (g_countTime)
+                            std::snprintf(buf, sizeof(buf), " %X:%.0f/s,%.0fus/s,%.0fkI/s", kCountAddrs[k],
+                                          static_cast<double>(g_countCalls[k]) / sec,
+                                          static_cast<double>(g_countNs[k]) / 1000.0 / sec,
+                                          static_cast<double>(g_countInstr[k]) / 1000.0 / sec);
+                        else
+                            std::snprintf(buf, sizeof(buf), " %X:%.0f/s", kCountAddrs[k], static_cast<double>(g_countCalls[k]) / sec);
                         line += buf;
                         g_countCalls[k] = 0u;
+                        g_countNs[k] = 0u;
+                        g_countInstr[k] = 0u;
                     }
                     std::fprintf(stderr, "%s\n", line.c_str());
+                    // the DTX channel table (16 x 0x44 at 0x7A1160): which channels exist and which callbacks they use
+                    for (uint32_t i = 0u; i < 16u; ++i)
+                    {
+                        const uint8_t *o = rdram + 0x007A1160u + 0x44u * i;
+                        uint32_t w[17];
+                        std::memcpy(w, o, sizeof(w));
+                        if ((w[0] & 0xFFu) == 0u)
+                            continue;
+                        std::fprintf(stderr, "[adx-dtx] ch%u state=%02X.%02X.%02X rcv=%08X snd=%08X cnt=%08X peer=%08X buf=%08X\n", i,
+                                     w[0] & 0xFFu, (w[0] >> 8) & 0xFFu, (w[0] >> 16) & 0xFFu, w[8], w[10], w[2], w[5], w[3]);
+                    }
                     g_countStart = now;
                 }
+            }
+            if (g_countTime)
+            {
+                uint32_t i0 = 0u, c0 = 0u, i1 = 0u, c1 = 0u;
+                bool pmu = false;
+#if defined(PLATFORM_VITA)
+                pmu = ps2x_vita_pmu_read_fast && ps2x_vita_pmu_read_fast(&i0, &c0);
+#endif
+                const auto t0 = std::chrono::steady_clock::now();
+                g_countOrig[I](rdram, ctx, runtime);
+#if defined(PLATFORM_VITA)
+                if (pmu && ps2x_vita_pmu_read_fast(&i1, &c1))
+                    g_countInstr[I] += static_cast<uint32_t>(i1 - i0);
+#endif
+                g_countNs[I] += static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+                return;
             }
             g_countOrig[I](rdram, ctx, runtime);
         }
@@ -1135,6 +1183,151 @@ namespace p3fes_native_bgm_hooks
                 g_countOrig[i] = current;
                 runtime.replaceFunction(kCountAddrs[i], wrappers[i]);
             }
+        }
+
+
+        // P3FES_ADX_MARK=1 (measurement, with PS2X_EE_SAMPLE=1): every guest function of the CRI ADX library
+        // (0x503000..0x566800: kernel stubs, SIF, libc, CRI ADX) gets a pass-through wrapper that publishes its own address as the EE sampler's current
+        // function while it runs and restores the caller's on return. In a normal build direct calls publish nothing,
+        // so the sampler charges a whole ADXT tick to the last function the dispatcher entered (0x549F5C in the
+        // lobby); with the marks the [ee-sample] histogram is a per-function self-time profile of the library.
+        constexpr size_t kMarkMax = 3000u;
+        constexpr uint32_t kMarkLo = 0x00503000u, kMarkHi = 0x00566800u;
+        uint32_t g_markAddr[kMarkMax] = {};
+        GuestFunction g_markOrig[kMarkMax] = {};
+        size_t g_markCount = 0u;
+
+        // P3FES_ADX_MARK=2: the same wrappers account instructions instead (Vita PMU of the game thread, needs
+        // PS2X_VITA_PMU=1; user-mode instructions only, so the reads cost nothing in the count): exclusive = inclusive
+        // minus the inclusive cost of the wrapped functions it called, per call that returned to its caller. One
+        // "[adx-prof]" block every 5 s: the 40 busiest functions in thousands of instructions per second.
+        bool g_markPmu = false;
+        struct MarkAcc
+        {
+            uint64_t calls = 0u, incomplete = 0u, excl = 0u, incl = 0u, entered = 0u;
+        };
+        MarkAcc g_markAcc[kMarkMax];
+        uint64_t g_markChild[66] = {};
+        int g_markDepth = 0;
+        uint32_t g_markTick = 0u;
+        std::chrono::steady_clock::time_point g_markLast{};
+
+        void markReport()
+        {
+            const auto now = std::chrono::steady_clock::now();
+            if (g_markLast.time_since_epoch().count() == 0)
+            {
+                g_markLast = now;
+                return;
+            }
+            const double sec = std::chrono::duration<double>(now - g_markLast).count();
+            if (sec < 5.0)
+                return;
+            g_markLast = now;
+            std::vector<size_t> order;
+            double sum = 0.0;
+            for (size_t i = 0u; i < g_markCount; ++i)
+            {
+                if (g_markAcc[i].calls || g_markAcc[i].incomplete || g_markAcc[i].entered)
+                    order.push_back(i);
+                sum += static_cast<double>(g_markAcc[i].excl);
+            }
+            std::sort(order.begin(), order.end(), [](size_t a, size_t b) { return g_markAcc[a].excl != g_markAcc[b].excl ? g_markAcc[a].excl > g_markAcc[b].excl : g_markAcc[a].entered > g_markAcc[b].entered; });
+            std::fprintf(stderr, "[adx-prof] window %.1fs: exclusive instructions in wrapped functions %.0f k/s\n", sec, sum / 1000.0 / sec);
+            for (size_t k = 0u; k < order.size() && k < 70u; ++k)
+            {
+                const size_t i = order[k];
+                const MarkAcc &a = g_markAcc[i];
+                std::fprintf(stderr, "[adx-prof] %08X calls/s=%.0f excl=%.0fk/s incl=%.0fk/s per-call excl=%.0f incomplete/s=%.0f entered/s=%.0f\n", g_markAddr[i],
+                             a.calls / sec, a.excl / 1000.0 / sec, a.incl / 1000.0 / sec,
+                             static_cast<double>(a.excl) / static_cast<double>(a.calls ? a.calls : 1u), a.incomplete / sec, a.entered / sec);
+            }
+            for (size_t i = 0u; i < g_markCount; ++i)
+                g_markAcc[i] = MarkAcc{};
+        }
+
+        template <size_t I>
+        void adxMarkHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            const uint32_t previous = g_ps2EeSampleCurrent.load(std::memory_order_relaxed);
+            g_ps2EeSampleCurrent.store(g_markAddr[I], std::memory_order_relaxed);
+#if defined(PLATFORM_VITA)
+            if (g_markPmu && g_markDepth < 64)
+            {
+                const uint32_t ra = getRegU32(ctx, 31);
+                const int depth = g_markDepth;
+                g_markDepth = depth + 1;
+                g_markChild[depth + 1] = 0u;
+                ++g_markAcc[I].entered;
+                // Leaves through an exception (a blocked guest thread unwinds the whole host stack): the frame still
+                // reports what ran inside it so far, under "incomplete".
+                struct Frame
+                {
+                    size_t index;
+                    int depth;
+                    uint32_t start;
+                    bool done = false;
+                    ~Frame()
+                    {
+                        g_markDepth = depth;
+                        if (done)
+                            return;
+                        uint32_t i1 = 0u, c1 = 0u;
+                        ps2x_vita_pmu_read_fast(&i1, &c1);
+                        const uint64_t incl = static_cast<uint32_t>(i1 - start);
+                        const uint64_t child = g_markChild[depth + 1];
+                        MarkAcc &a = g_markAcc[index];
+                        ++a.incomplete;
+                        a.incl += incl;
+                        a.excl += incl > child ? incl - child : 0u;
+                        g_markChild[depth] += incl;
+                    }
+                } frame{I, depth, 0u};
+                uint32_t i0 = 0u, c0 = 0u, i1 = 0u, c1 = 0u;
+                ps2x_vita_pmu_read_fast(&i0, &c0);
+                frame.start = i0;
+                g_markOrig[I](rdram, ctx, runtime);
+                ps2x_vita_pmu_read_fast(&i1, &c1);
+                frame.done = true;
+                const uint64_t incl = static_cast<uint32_t>(i1 - i0);
+                const uint64_t child = g_markChild[depth + 1];
+                MarkAcc &a = g_markAcc[I];
+                if (ctx->pc != ra)
+                    ++a.incomplete;
+                else
+                    ++a.calls;
+                a.incl += incl;
+                a.excl += incl > child ? incl - child : 0u;
+                g_markChild[depth] += incl;
+                if ((++g_markTick & 255u) == 0u)
+                    markReport();
+                g_ps2EeSampleCurrent.store(previous, std::memory_order_relaxed);
+                return;
+            }
+#endif
+            g_markOrig[I](rdram, ctx, runtime);
+            g_ps2EeSampleCurrent.store(previous, std::memory_order_relaxed);
+        }
+
+        template <size_t... Is>
+        void installMarkHooks(PS2Runtime &runtime, std::index_sequence<Is...>)
+        {
+            static const GuestFunction wrappers[] = {&adxMarkHook<Is>...};
+            for (uint32_t address = kMarkLo; address < kMarkHi && g_markCount < kMarkMax; address += 4u)
+            {
+                if (address >= 0x00512000u && address < 0x00535000u)
+                    continue; // libc / libm / libgcc / memory-card code: not part of the ADX path
+                if (!runtime.hasFunction(address))
+                    continue;
+                GuestFunction current = runtime.lookupFunction(address);
+                if (!current)
+                    continue;
+                g_markAddr[g_markCount] = address;
+                g_markOrig[g_markCount] = current;
+                if (runtime.replaceFunction(address, wrappers[g_markCount]))
+                    ++g_markCount;
+            }
+            std::fprintf(stderr, "[adx-mark] %u functions wrapped (limit %u, scan reached %s)\n", static_cast<unsigned>(g_markCount), static_cast<unsigned>(kMarkMax), g_markCount >= kMarkMax ? "LIMIT" : "end");
         }
 
         struct HookSpec
@@ -1172,8 +1365,18 @@ namespace p3fes_native_bgm_hooks
             }
             std::fprintf(stderr, "[adx-diag] hooks installed (P3FES_ADX_DIAG)\n");
         }
+        static bool markDone = false;
+        if (const char *mark = std::getenv("P3FES_ADX_MARK"); !markDone && mark && *mark && *mark != '0')
+        {
+            markDone = true;
+            g_markPmu = *mark == '2';
+            installMarkHooks(runtime, std::make_index_sequence<kMarkMax>{});
+        }
         if (const char *count = std::getenv("P3FES_ADX_COUNT"); count && *count && *count != '0')
+        {
+            g_countTime = (*count == '2');
             installCountHooks(runtime, std::make_index_sequence<kCountN>{});
+        }
         if (!g_adxDecParsed)
         {
             g_adxDecParsed = true;

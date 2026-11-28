@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -129,6 +131,7 @@ namespace ps2x::iop::detail
             std::array<int32_t, kMaxRnaChannels> pan{};
             bool panSet = false;
             float volume = 1.0f; // linear, from cmd 5 (1.0 until the EE sets one)
+            uint64_t pushedFrames = 0u; // input frames handed to the SPU2 stream since it was last reset (diagnostics)
         };
 
         // PS2X_DTX_PAN=0 plays every renderer at unity on both sides (the behaviour before the pan law was added).
@@ -156,12 +159,137 @@ namespace ps2x::iop::detail
             right = std::sin(angle);
         }
 
+        // PS2X_DTX_PROF=1 (measurement): game-thread instructions (Vita PMU, needs PS2X_VITA_PMU) of the phases of one
+        // answered block, one "[dtx-prof]" line every 5 s.
+#if defined(__vita__)
+        extern "C" __attribute__((weak)) int ps2x_vita_pmu_read_fast(uint32_t *instr, uint32_t *cycles);
+        inline uint32_t profStamp()
+        {
+            uint32_t i = 0u, c = 0u;
+            return ps2x_vita_pmu_read_fast && ps2x_vita_pmu_read_fast(&i, &c) ? i : 0u;
+        }
+#else
+        inline uint32_t profStamp() { return 0u; }
+#endif
+        struct DtxProf
+        {
+            int64_t depthMin = INT64_MAX, depthMax = INT64_MIN;
+            uint64_t blocks = 0u, entries = 0u, nonEmpty = 0u, total = 0u, parse = 0u, play = 0u, ret = 0u, tail = 0u, push = 0u, pushes = 0u;
+            std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+            void report()
+            {
+                const auto now = std::chrono::steady_clock::now();
+                const double sec = std::chrono::duration<double>(now - last).count();
+                if (sec < 5.0)
+                    return;
+                const double b = blocks ? static_cast<double>(blocks) : 1.0;
+                std::fprintf(stderr,
+                             "[dtx-prof] %.0f blocks/s (%.0f with entries/s, %.2f entries/block) instr/block: total %.0f parse %.0f play %.0f (of which %llu pushes/s, %.0f instr/push) returnSpace %.0f tail %.0f\n",
+                             blocks / sec, nonEmpty / sec, entries / b, total / b, parse / b, play / b,
+                             static_cast<unsigned long long>(pushes / sec), pushes ? static_cast<double>(push) / pushes : 0.0, ret / b, tail / b);
+                std::fprintf(stderr, "[dtx-prof] stream input frames queued before a refill: min %lld max %lld\n",
+                             static_cast<long long>(depthMin == INT64_MAX ? 0 : depthMin), static_cast<long long>(depthMax == INT64_MIN ? 0 : depthMax));
+                depthMin = INT64_MAX;
+                depthMax = INT64_MIN;
+                blocks = entries = nonEmpty = total = parse = play = ret = tail = push = pushes = 0u;
+                last = now;
+            }
+        };
+        DtxProf g_dtxProf;
+        // read on first use: static initialisation runs before runtime.cfg reaches the environment
+        bool dtxProfOn()
+        {
+            static const bool on = std::getenv("PS2X_DTX_PROF") != nullptr;
+            return on;
+        }
+
+        class CriDtxService;
+        std::atomic<CriDtxService *> g_instance{nullptr}; // the one service, for ps2x_cri_dtx_answer_empty
+
         class CriDtxService final : public IopService
         {
         public:
             explicit CriDtxService(IopHost &host)
                 : m_host(host)
             {
+                g_instance.store(this, std::memory_order_release);
+            }
+
+            ~CriDtxService() override
+            {
+                CriDtxService *self = this;
+                g_instance.compare_exchange_strong(self, nullptr, std::memory_order_acq_rel);
+            }
+
+            // Smallest buffered playing time, in milliseconds, over the renderers that are playing (an SPU2 stream and PCM
+            // already pushed to it); -1 when none is. The EE-side tick gate (p3fes_native_frame_cuts.cpp) only skips an ADXT
+            // server tick while every playing stream has this much audio queued, so a skipped tick cannot starve it.
+            [[nodiscard]] int32_t minQueuedMilliseconds() const
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                if (m_sink == nullptr)
+                    return -1;
+                int64_t best = -1;
+                for (const auto &entry : m_rna)
+                {
+                    const Rna &rna = entry.second;
+                    if (rna.stream < 0 || rna.pushedFrames == 0u)
+                        continue;
+                    const int64_t consumed = static_cast<int64_t>(m_sink->consumed(static_cast<uint32_t>(rna.stream)));
+                    const int64_t queued = std::max<int64_t>(0, static_cast<int64_t>(rna.pushedFrames) - consumed);
+                    const int64_t ms = queued * 1000 / std::max<uint32_t>(rna.sampleRate, 1u);
+                    best = best < 0 ? ms : std::min(best, ms);
+                }
+                return static_cast<int32_t>(std::min<int64_t>(best, 100000));
+            }
+
+            // True when a block the EE sends on the channel whose EE buffer is `eeBuffer`, carrying no entries, would be
+            // answered with no entries and no other effect than the counters: the RNA command channel always is
+            // (it only parses commands), the SJX channel is unless it owes the EE space (reclaim, or played PCM not yet
+            // returned) or still holds announced chunks the next block would hand to the SPU2. Mirrors onSifTransfer
+            // and returnSpaceLocked; any doubt answers false. The EE-side gate for empty DTX exchanges
+            // (p3fes_native_frame_cuts.cpp) asks it.
+            [[nodiscard]] bool emptyBlockAnswerIsEmpty(uint32_t eeBuffer) const
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                const Channel *channel = nullptr;
+                for (const auto &entry : m_channels)
+                {
+                    if (entry.second.eeBuffer == eeBuffer)
+                    {
+                        channel = &entry.second;
+                        break;
+                    }
+                }
+                if (channel == nullptr)
+                    return false;
+                if (channel->index == 1u)
+                    return true;
+                if (channel->index != 0u)
+                    return false;
+                for (const auto &entry : m_sjx)
+                {
+                    const SjxLink &link = entry.second;
+                    if (link.id != 1u)
+                        continue;
+                    if (!link.reclaim.empty() || !link.unplayed.empty())
+                        return false;
+                    if (link.playing.empty())
+                        continue;
+                    const Rna *rna = const_cast<CriDtxService *>(this)->rnaForSjuniLocked(link.sjuni);
+                    if (rna == nullptr || rna->stream < 0 || m_sink == nullptr)
+                        return false;
+                    const uint64_t playedBytes = m_sink->consumed(static_cast<uint32_t>(rna->stream)) * sizeof(int16_t);
+                    if (playedBytes <= link.returnedBytes)
+                        continue;
+                    const Chunk &front = link.playing.front();
+                    uint32_t piece = static_cast<uint32_t>(std::min<uint64_t>(playedBytes - link.returnedBytes, front.length));
+                    if (piece < front.length)
+                        piece &= ~(kReturnGranularity - 1u);
+                    if (piece != 0u)
+                        return false;
+                }
+                return true;
             }
 
             [[nodiscard]] std::string_view name() const override
@@ -232,6 +360,8 @@ namespace ps2x::iop::detail
                 if (transfer.kind != SifTransferKind::SetDma || transfer.phase != SifTransferPhase::AfterCopy)
                     return;
 
+                const bool prof = dtxProfOn();
+                const uint32_t p0 = prof ? profStamp() : 0u;
                 std::lock_guard<std::mutex> lock(m_mutex);
                 const Channel *channel = nullptr;
                 for (const auto &entry : m_channels)
@@ -267,23 +397,46 @@ namespace ps2x::iop::detail
                     return;
                 ++m_blockCount;
 
+                const uint32_t p1 = prof ? profStamp() : 0u;
                 for (uint32_t i = 0u; i < entryCount; ++i)
                     parseEntryLocked(&block[(kBlockEntryOffset + i * kBlockEntryBytes) / sizeof(uint32_t)]);
+                const uint32_t p2 = prof ? profStamp() : 0u;
 
                 uint32_t answer[kMaxBlockBytes / sizeof(uint32_t)];
                 std::memset(answer, 0, blockBytes);
                 uint32_t answered = 0u;
                 // Only the SJX channel has a receive callback that understands "space returned" entries.
+                uint32_t p3 = 0u, p4 = 0u;
                 if (channel->index == 0u)
                 {
                     playPendingLocked();
+                    p3 = prof ? profStamp() : 0u;
                     answered = returnSpaceLocked(answer, maxEntries);
+                    p4 = prof ? profStamp() : 0u;
                 }
                 answer[0] = answered;
                 // The EE waits until the counter in its buffer is greater than the one it sent (observed: sent N,
                 // physical IRX answers N + 1).
                 answer[blockWords - 1u] = counterIn + 1u;
                 (void)m_host.writeGuest(channel->eeBuffer, answer, blockBytes);
+                if (prof)
+                {
+                    const uint32_t p5 = profStamp();
+                    ++g_dtxProf.blocks;
+                    g_dtxProf.entries += entryCount;
+                    g_dtxProf.nonEmpty += (entryCount != 0u || answered != 0u) ? 1u : 0u;
+                    g_dtxProf.total += p5 - p0;
+                    g_dtxProf.parse += (p2 - p1);
+                    if (channel->index == 0u)
+                    {
+                        g_dtxProf.play += p3 - p2;
+                        g_dtxProf.ret += p4 - p3;
+                        g_dtxProf.tail += p5 - p4;
+                    }
+                    else
+                        g_dtxProf.tail += p5 - p2;
+                    g_dtxProf.report();
+                }
             }
 
             // True for the control blocks of a DTX channel this service has created: it answers them from the EE's
@@ -374,6 +527,84 @@ namespace ps2x::iop::detail
                 }
             }
 
+
+            // Round to nearest even like std::lrintf, for |v| < 2^22: adding 1.5 * 2^23 leaves the rounded integer in the
+            // low mantissa bits (what lrintf costs as a libm call per sample on the Vita is why this exists).
+            static inline int32_t roundNearestEven(float v)
+            {
+                const float t = v + 12582912.0f;
+                int32_t bits;
+                std::memcpy(&bits, &t, sizeof(bits));
+                return bits - 0x4B400000;
+            }
+
+            static inline int16_t toS16(float v)
+            {
+                const int32_t r = roundNearestEven(v);
+                return static_cast<int16_t>(r < -32768 ? -32768 : (r > 32767 ? 32767 : r));
+            }
+
+            // stereo[2f], stereo[2f+1] = clamp(round(sum_c pcm[c][f] * gain[c])) for left and right. Same arithmetic as
+            // the loop it replaces (accumulate in channel order from 0.0f, round to nearest even, clamp), without the
+            // per-sample inner loop and libm call. PS2X_DTX_MIXCHECK=1 recomputes with lrintf and counts differences.
+            void mixPanned(const std::vector<int16_t> *pcm, uint32_t channels, const float *gl, const float *gr,
+                           uint32_t frames, int16_t *stereo)
+            {
+                const int16_t *p0 = pcm[0].data();
+                const int16_t *p1 = channels > 1u ? pcm[1].data() : nullptr;
+                if (channels == 1u)
+                {
+                    for (uint32_t f = 0u; f < frames; ++f)
+                    {
+                        const float s = static_cast<float>(p0[f]);
+                        float l = 0.0f, r = 0.0f;
+                        l += s * gl[0];
+                        r += s * gr[0];
+                        stereo[f * 2u] = toS16(l);
+                        stereo[f * 2u + 1u] = toS16(r);
+                    }
+                }
+                else
+                {
+                    for (uint32_t f = 0u; f < frames; ++f)
+                    {
+                        const float a = static_cast<float>(p0[f]);
+                        const float b = static_cast<float>(p1[f]);
+                        float l = 0.0f, r = 0.0f;
+                        l += a * gl[0];
+                        r += a * gr[0];
+                        l += b * gl[1];
+                        r += b * gr[1];
+                        stereo[f * 2u] = toS16(l);
+                        stereo[f * 2u + 1u] = toS16(r);
+                    }
+                }
+                static const bool check = std::getenv("PS2X_DTX_MIXCHECK") != nullptr;
+                if (check)
+                {
+                    uint32_t bad = 0u;
+                    for (uint32_t f = 0u; f < frames; ++f)
+                    {
+                        float l = 0.0f, r = 0.0f;
+                        for (uint32_t c = 0u; c < channels; ++c)
+                        {
+                            l += static_cast<float>(pcm[c][f]) * gl[c];
+                            r += static_cast<float>(pcm[c][f]) * gr[c];
+                        }
+                        const int16_t el = static_cast<int16_t>(std::clamp(std::lrintf(l), -32768L, 32767L));
+                        const int16_t er = static_cast<int16_t>(std::clamp(std::lrintf(r), -32768L, 32767L));
+                        bad += (el != stereo[f * 2u]) + (er != stereo[f * 2u + 1u]);
+                    }
+                    static uint64_t samples = 0u, mismatches = 0u;
+                    samples += static_cast<uint64_t>(frames) * 2u;
+                    mismatches += bad;
+                    static uint32_t calls = 0u;
+                    if ((++calls % 600u) == 0u)
+                        std::fprintf(stderr, "[dtx-mixcheck] samples=%llu mismatches=%llu\n", static_cast<unsigned long long>(samples),
+                                     static_cast<unsigned long long>(mismatches));
+                }
+            }
+
             // Moves PCM the EE has announced into the SPU2 stream of its renderer, left and right together.
             void playPendingLocked()
             {
@@ -402,7 +633,9 @@ namespace ps2x::iop::detail
                         if (bytes == 0u)
                             break;
                         const uint32_t frames = bytes / sizeof(int16_t);
-                        std::vector<int16_t> channelPcm[kMaxRnaChannels];
+                        // Scratch buffers are members: a chunk is a few hundred frames every tick, and three fresh vectors
+                        // (zero-filled) per push were a visible part of the block's cost.
+                        std::vector<int16_t> *channelPcm = m_scratchPcm;
                         bool readable = true;
                         for (uint32_t c = 0u; c < rna.channels; ++c)
                         {
@@ -410,7 +643,8 @@ namespace ps2x::iop::detail
                             readable = readable && m_host.readIopMemory(links[c]->unplayed.front().address,
                                                                         channelPcm[c].data(), bytes);
                         }
-                        std::vector<int16_t> stereo(static_cast<size_t>(frames) * 2u, 0);
+                        std::vector<int16_t> &stereo = m_scratchStereo;
+                        stereo.assign(static_cast<size_t>(frames) * 2u, 0);
                         if (readable)
                         {
                             if (panLawEnabled())
@@ -428,17 +662,7 @@ namespace ps2x::iop::detail
                                     gl[c] *= rna.volume;
                                     gr[c] *= rna.volume;
                                 }
-                                for (uint32_t f = 0u; f < frames; ++f)
-                                {
-                                    float l = 0.0f, r = 0.0f;
-                                    for (uint32_t c = 0u; c < rna.channels; ++c)
-                                    {
-                                        l += static_cast<float>(channelPcm[c][f]) * gl[c];
-                                        r += static_cast<float>(channelPcm[c][f]) * gr[c];
-                                    }
-                                    stereo[f * 2u] = static_cast<int16_t>(std::clamp(std::lrintf(l), -32768L, 32767L));
-                                    stereo[f * 2u + 1u] = static_cast<int16_t>(std::clamp(std::lrintf(r), -32768L, 32767L));
-                                }
+                                mixPanned(channelPcm, rna.channels, gl, gr, frames, stereo.data());
                             }
                             else
                             {
@@ -450,8 +674,22 @@ namespace ps2x::iop::detail
                             }
                         }
                         // Unreadable memory plays as silence of the same length so the pacing is unchanged.
+                        if (dtxProfOn() && rna.pushedFrames != 0u)
+                        {
+                            // margin before the refill: input frames still queued for the SPU2 (0 = it ran dry)
+                            const int64_t depth = static_cast<int64_t>(rna.pushedFrames) - static_cast<int64_t>(m_sink->consumed(static_cast<uint32_t>(rna.stream)));
+                            g_dtxProf.depthMin = std::min(g_dtxProf.depthMin, depth);
+                            g_dtxProf.depthMax = std::max(g_dtxProf.depthMax, depth);
+                        }
+                        const uint32_t q0 = dtxProfOn() ? profStamp() : 0u;
                         m_sink->push(static_cast<uint32_t>(rna.stream), rna.sampleRate, stereo.data(), frames);
+                        if (dtxProfOn())
+                        {
+                            g_dtxProf.push += profStamp() - q0;
+                            ++g_dtxProf.pushes;
+                        }
                         m_framesQueued += frames;
+                        rna.pushedFrames += frames;
                         for (uint32_t c = 0u; c < rna.channels; ++c)
                         {
                             Chunk &front = links[c]->unplayed.front();
@@ -537,6 +775,7 @@ namespace ps2x::iop::detail
 
             void resetRnaLocked(Rna &rna, bool returnPending)
             {
+                rna.pushedFrames = 0u;
                 if (rna.stream >= 0 && m_sink != nullptr)
                     m_sink->reset(static_cast<uint32_t>(rna.stream));
                 for (uint32_t c = 0u; c < rna.channels; ++c)
@@ -702,7 +941,23 @@ namespace ps2x::iop::detail
             uint64_t m_chunksReturned = 0u;
             uint64_t m_framesQueued = 0u;
             uint32_t m_unknownLogs = 0u;
+            std::vector<int16_t> m_scratchPcm[kMaxRnaChannels];
+            std::vector<int16_t> m_scratchStereo;
         };
+    }
+
+    // See CriDtxService::emptyBlockAnswerIsEmpty. 0 when there is no service or any doubt.
+    extern "C" int ps2x_cri_dtx_answer_empty(uint32_t eeBuffer)
+    {
+        CriDtxService *service = g_instance.load(std::memory_order_acquire);
+        return service != nullptr && service->emptyBlockAnswerIsEmpty(eeBuffer) ? 1 : 0;
+    }
+
+    // See CriDtxService::minQueuedMilliseconds. -1 when no renderer is playing or there is no service.
+    extern "C" int ps2x_cri_dtx_min_queued_ms(void)
+    {
+        CriDtxService *service = g_instance.load(std::memory_order_acquire);
+        return service != nullptr ? service->minQueuedMilliseconds() : -1;
     }
 
     std::unique_ptr<IopService> createCriDtxService(IopHost &host)
