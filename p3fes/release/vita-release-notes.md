@@ -5,6 +5,21 @@ USA PS2 executable (SLUS-21621), so it contains no game data: you need your own 
 
 Build: `@COMMIT@`, Vita app version `@APP_VER@`, @DATE@.
 
+### New in this beta
+
+- **Voices**: battle voices and other streamed sounds that were silent in beta 2 now play.
+- **Speed**: the game code goes through a new optimiser and each game thread has its own stack. In an emulator the
+  main thread does 19 to 31 % less work, depending on the scene, and the app is less than half its former size.
+- **School**: the entrance and the main hall run faster.
+- **Movies**: when a movie has no converted version and the game decodes it itself, its sound no longer falls behind.
+
+**The optimised code has not been run on a real Vita yet**, only in the Vita3K emulator and on a computer. If this
+version crashes or runs worse for you, please report it and install beta 2 again: your saves and data stay in place.
+Make a copy of `ux0:data/p3fes/memcards/` before you update.
+
+Two players reported a crash after the first Persona awakening in beta 2. We could not reproduce it, so it may still
+happen: if it does, please send `runtime.log`.
+
 ### Gameplay controls
 
 Open **System → Config** and press **R** for the gameplay settings. Select **Confirm** to save changes.
