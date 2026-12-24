@@ -4,6 +4,7 @@
 #   OUTDIR/LABEL.log            runtime log
 #   OUTDIR/LABEL/frame-N.p3fb   captures asked with P3FES_FRAME_DIAG=N[,N...] (seconds since first frame);
 #                               convert with p3fb2png.py
+#   OUTDIR/LABEL.counters       instead of the .sample below, with COUNTERS=1: exact counts per thread (thread_counters.py)
 #   OUTDIR/LABEL.sample         if SAMPLE_AT=<second> is in the environment (SAMPLE_SECONDS, default 10)
 # Default pad script loads memory-card slot 1 (the dorm lounge, reached ~90 s in); override with
 # PS2X_PAD_SCRIPT=... as a VAR. Sound drivers are skipped unless SFX=1 is in the environment.
@@ -24,7 +25,11 @@ env P3FES_NATIVE_RW=1 P3FES_NATIVE_CAMERA=1 P3FES_NATIVE_MATH=1 P3FES_NATIVE_RW_
 pid=$!
 if [ -n "$SAMPLE_AT" ]; then
     perl -e "sleep $SAMPLE_AT"
-    sample $pid "${SAMPLE_SECONDS:-10}" 1 -mayDie -file "$out/$label.sample" > /dev/null 2>&1
+    if [ "$COUNTERS" = 1 ]; then
+        python3 "$root/p3fes/scripts/perf/thread_counters.py" $pid "${SAMPLE_SECONDS:-10}" > "$out/$label.counters"
+    else
+        sample $pid "${SAMPLE_SECONDS:-10}" 1 -mayDie -file "$out/$label.sample" > /dev/null 2>&1
+    fi
     rest=$((secs - SAMPLE_AT - ${SAMPLE_SECONDS:-10})); [ "$rest" -gt 0 ] && perl -e "sleep $rest"
 else
     perl -e "sleep $secs"

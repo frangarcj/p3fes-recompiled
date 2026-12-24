@@ -1,0 +1,32 @@
+{
+ "lounge": {
+  "minstr": 201.1,
+  "fps": 30.4,
+  "checkpoints": null,
+  "unwinds": 0
+ },
+ "dialogue": {
+  "minstr": 205.3,
+  "fps": 30.0,
+  "checkpoints": null,
+  "unwinds": 0
+ },
+ "battle": {
+  "minstr": 177.6,
+  "fps": 30.0,
+  "checkpoints": null,
+  "unwinds": 0
+ },
+ "shop": {
+  "minstr": 201.4,
+  "fps": 30.6,
+  "checkpoints": null,
+  "unwinds": 0
+ },
+ "tartarus": {
+  "minstr": 199.1,
+  "fps": 30.6,
+  "checkpoints": null,
+  "unwinds": 0
+ }
+}
