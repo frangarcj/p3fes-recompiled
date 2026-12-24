@@ -167,10 +167,11 @@ namespace ee_fibers
                     ++clean;
                 deepest = std::max(deepest, (fiber->words - clean) * sizeof(uint64_t));
             }
-            std::fprintf(stderr, "[ee-fiber] %.1fs starts=%llu parks=%llu unwinds=%llu discards=%llu | stacks=%zu parked=%zu deepest=%zu KB of %zu\n",
+            std::fprintf(stderr, "[ee-fiber] %.1fs starts=%llu parks=%llu unwinds=%llu discards=%llu | stacks=%u parked=%u deepest=%u KB of %u\n",
                          seconds, static_cast<unsigned long long>(g_stats.starts), static_cast<unsigned long long>(g_stats.parks),
                          static_cast<unsigned long long>(g_stats.unwinds), static_cast<unsigned long long>(g_stats.discards),
-                         g_all.size(), g_parked.size(), deepest / 1024u, stackBytes() / 1024u);
+                         static_cast<unsigned>(g_all.size()), static_cast<unsigned>(g_parked.size()),
+                         static_cast<unsigned>(deepest / 1024u), static_cast<unsigned>(stackBytes() / 1024u));
             g_stats = {};
             last = now;
         }
@@ -186,8 +187,8 @@ namespace ee_fibers
             tailDepth = previousDepth;
             if (fiber.stack[0] != kPaint || fiber.stack[1] != kPaint)
             {
-                std::fprintf(stderr, "[ee-fiber] host stack overflow (%zu KB; PS2X_EE_FIBER_STACK_KB), ctx pc=0x%08X\n",
-                             stackBytes() / 1024u, fiber.ctx ? fiber.ctx->pc : 0u);
+                std::fprintf(stderr, "[ee-fiber] host stack overflow (%u KB; PS2X_EE_FIBER_STACK_KB), ctx pc=0x%08X\n",
+                             static_cast<unsigned>(stackBytes() / 1024u), fiber.ctx ? fiber.ctx->pc : 0u);
                 std::fflush(stderr);
                 std::abort();
             }
@@ -237,7 +238,7 @@ namespace ee_fibers
             const char *v = std::getenv("PS2X_EE_FIBERS");
             const bool value = v && *v && *v != '0';
             if (value)
-                std::fprintf(stderr, "[ee-fiber] guest contexts run on their own host stacks (%zu KB each)\n", stackBytes() / 1024u);
+                std::fprintf(stderr, "[ee-fiber] guest contexts run on their own host stacks (%u KB each)\n", static_cast<unsigned>(stackBytes() / 1024u));
             return value;
         }();
         return on;
