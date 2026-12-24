@@ -3165,6 +3165,10 @@ bool PS2Runtime::eeCheckpointSlow(uint32_t cycles) noexcept
         const long parsed = value ? std::strtol(value, nullptr, 10) : 1024;
         return static_cast<int32_t>(parsed < 0 ? 0 : (parsed > 65536 ? 65536 : parsed));
     }();
+    // Code for guests with their own stack never goes through dispatchGuestBranch, which settles this otherwise: left
+    // unsettled, every loop iteration of the guest visited the scheduler (dorm lounge: 549,000 visits a second).
+    if (g_callTraceSetting.load(std::memory_order_relaxed) == 2u && std::getenv("PS2X_EE_TRACE_CALLS") == nullptr)
+        g_callTraceSetting.store(0u, std::memory_order_relaxed);
     m_eeQuantum = (branchRingEnabled() || g_callTraceSetting.load(std::memory_order_relaxed) != 0u)
                       ? 0
                       : configuredQuantum;
@@ -3175,10 +3179,13 @@ bool PS2Runtime::eeCheckpointSlow(uint32_t cycles) noexcept
     m_eeBudgetStart = m_eeQuantum;
     m_eeBudget = m_eeQuantum;
     const bool due = m_eeScheduler->checkpointDue(charged);
+    ++ee_fibers::checkpoints;
+    ee_fibers::checkpointsDue += due;
     if (due && ee_fibers::onFiber())
     {
         if (ee_fibers::atomicDepth != 0)
         {
+            ++ee_fibers::checkpointsAtomic;
             m_eeBudgetStart = m_eeBudget = 0; // visit the scheduler at the first checkpoint outside
             return false;
         }

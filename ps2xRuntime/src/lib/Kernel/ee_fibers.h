@@ -45,6 +45,8 @@ namespace ee_fibers
     // For native code that calls a guest function and relies on nothing else running until it is done: scheduler
     // visits asked for by checkpoints wait until the outermost scope ends. A guest that blocks in it still unwinds.
     extern int atomicDepth;
+    // PS2X_EE_FIBER_DIAG: slow checkpoints, those with an event due, those that had to go on because of an Atomic.
+    extern uint32_t checkpoints, checkpointsDue, checkpointsAtomic;
     struct Atomic
     {
         Atomic() { ++atomicDepth; }

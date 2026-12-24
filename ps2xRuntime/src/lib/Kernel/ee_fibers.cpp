@@ -100,6 +100,7 @@ namespace ee_fibers
 {
     int tailDepth = 0;
     int atomicDepth = 0;
+    uint32_t checkpoints = 0, checkpointsDue = 0, checkpointsAtomic = 0;
 
     namespace
     {
@@ -170,6 +171,9 @@ namespace ee_fibers
                     ++clean;
                 deepest = std::max(deepest, (fiber->words - clean) * sizeof(uint64_t));
             }
+            std::fprintf(stderr, "[ee-fiber] checkpoints/s=%u due=%u atomic=%u\n", unsigned(checkpoints / seconds),
+                         unsigned(checkpointsDue / seconds), unsigned(checkpointsAtomic / seconds));
+            checkpoints = checkpointsDue = checkpointsAtomic = 0;
             std::fprintf(stderr, "[ee-fiber] %.1fs starts=%llu parks=%llu unwinds=%llu discards=%llu | stacks=%u parked=%u deepest=%u KB of %u\n",
                          seconds, static_cast<unsigned long long>(g_stats.starts), static_cast<unsigned long long>(g_stats.parks),
                          static_cast<unsigned long long>(g_stats.unwinds), static_cast<unsigned long long>(g_stats.discards),
