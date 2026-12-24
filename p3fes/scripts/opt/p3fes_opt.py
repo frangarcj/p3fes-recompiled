@@ -53,6 +53,7 @@ class P3(opt.Program):
     def __init__(self, fns, natives, generated):
         self.generated = generated
         self.odd = set()
+        self.switchable = False
         self.roots = {}
         super().__init__(fns, natives, GAME_GP, lambda hw: self.emitter)
         self.emitter = recomp.Emitter(False)
@@ -71,6 +72,8 @@ class P3(opt.Program):
             need, may, mod = super().call_sets(n)
             # Set here, perhaps changed by the callee and wanted afterwards (hand-written code): through the context.
             need |= after & mod & n.have & ~RESULTS & ~ARGS
+            if self.switchable or n.arg not in self.generated:
+                need |= pL(SP)      # the ordinary code keeps its registers there even if this one would not
             return need, may & ~need, mod
         need = pL(SP) | after & FOREIGN_MAY | n.have & VECTORS | (0 if n.ra else pL(31))
         return need, (FOREIGN_ARGS | ALLQ & ARGS & n.have) & ~need, FOREIGN_SETS | FOREIGN_MAY
@@ -138,6 +141,23 @@ class P3(opt.Program):
         if fnc in t:
             return [Mi(1 << FCC, t[fnc][1], f"fcc = {t[fnc][0]};")]
         raise Unsupported(f"cop1 fn {fnc}")
+
+    def vset(self, target, mask, e, u, scalar=None):
+        return super().vset(target, mask, e, u)     # always the vector form: it has the PS2's overflow in it
+
+    def cop2(self, i, S):
+        w = i.w
+        if i.rs >= 16 and (w & 63) >= 0x3C:
+            idx, ft, fs = (w >> 4) & 0x7C | w & 3, (w >> 16) & 31, (w >> 11) & 31
+            if 0x14 <= idx <= 0x17:
+                mask = sum(1 << k for k in range(4) if (w >> 21) & (8 >> k))
+                return self.vset(ft, mask, f"opt_ftoi({self.V(fs)}, {(1, 16, 4096, 32768)[idx - 0x14]}.0f)", pV(fs, mask))
+            o = super().cop2(i, S)
+            for m in o:
+                if isinstance(m.t, str):
+                    m.t = re.sub(r"rt_f(div|sqrt|rsqrt)\(", r"opt_v\1(c, ", m.t)
+            return o
+        return super().cop2(i, S)
 
     def plain(self, n):
         """is the address surely in main memory? The stack is, and so are constants that say so."""
@@ -253,7 +273,7 @@ class P3(opt.Program):
                 live = n.live & MASK
                 need, may, mod = self.call_sets(n)
                 g = self.known(n)
-                direct = g is not None and g.s in self.generated
+                direct = g is not None and g.s in self.generated and not self.switchable
                 if direct and g.IN & RA_PARTS and n.ra:
                     out(f"    OPT_G32(31, 0) = {n.ra:#x}u; OPT_G32(31, 1) = 0;")
                 st = " ".join(self.out(need | may & ~n.junk, n.S, not direct))
@@ -339,7 +359,8 @@ def left_alone(im, s, e):
         if op == 17 and i.rs in (2, 6):
             return f"{a:#x}: cfc1/ctc1"
         if op == 18 and (i.rs in (2, 6) or i.rs >= 16 and 0x30 <= (i.w & 63) < 0x3C or
-                         i.rs >= 16 and (i.w & 63) >= 0x3C and ((i.w >> 4) & 0x7C | i.w & 3) >= 0x32):
+                         
+                         i.rs >= 16 and (i.w & 63) >= 0x3C and ((i.w >> 4) & 0x7C | i.w & 3) in (*range(0x32, 0x38), *range(0x3E, 0x80))):
             return f"{a:#x}: VU0 control"
         if i.rt == GP and op in (8, 9, 13, 15, 24, 25, 30, 32, 33, 35, 36, 37, 39, 55) or i.rd == GP and op == 0 and i.fn not in (8, 17, 19, 24, 25, 26, 27):
             return f"{a:#x}: writes gp"
@@ -456,6 +477,8 @@ def main():
     ap.add_argument("--all", action="store_true")
     ap.add_argument("--only-ranges", action="store_true", help="look at no other function (quick; the rest is foreign)")
     ap.add_argument("--skip", action="append", default=[], help="start of a function to leave to the ordinary generator")
+    ap.add_argument("--switchable", action="store_true", help="to look for a fault: both codes in the program, every call "
+                    "through the function table, and P3FES_OPT_RANGE=a-b[,c-d...] (hex) says where the optimised one is used")
     ap.add_argument("--files", type=int, default=8)
     ap.add_argument("--report", action="store_true")
     args = ap.parse_args()
@@ -478,7 +501,8 @@ def main():
     register = open(os.path.join(args.code, "register_functions.cpp")).read()
     slot_of = {int(a, 16): (int(s), nm) for s, nm, a in
                re.findall(r"g_ps2RecompiledFunctionTable\[(\d+)\] = ([\w:]+); // (0x[0-9a-f]+)", register)}
-    own = set(re.findall(r"void (\w+)\(", open(os.path.join(args.code, "ps2_recompiled_functions.h")).read()))
+    sources = {os.path.basename(f)[:-4]: open(f).read() for f in glob.glob(os.path.join(args.code, "*_0x*.cpp"))}
+    own = {nm for nm, text in sources.items() if "\n// Address: 0x" in text}    # the others are wrappers of runtime handlers
     slots = {}
     for a, (_, nm) in slot_of.items():
         slots.setdefault(nm, []).append(a)
@@ -494,9 +518,9 @@ def main():
             if why:
                 foreign[s] = why
     # Optional patches, and the function whose patch reads a register of its caller (bp_root reads s3 of 0x1fedc8's).
-    for f in glob.glob(os.path.join(args.code, "*.cpp")):
-        a = int(f[-10:-4], 16) if f[-12:-10] == "0x" else 0
-        if a in starts and a not in foreign and "ps2xRuntimePatchEnabled" in open(f).read():
+    for nm, text in sources.items():
+        a = int(nm[-6:], 16)
+        if a in starts and a not in foreign and "ps2xRuntimePatchEnabled" in text:
             foreign[a] = "optional patch"
             for s in order:
                 if s not in foreign and any(im.word(x) == 0x0C000000 | a >> 2 for x in range(s, ends[s], 4)):
@@ -544,6 +568,7 @@ def main():
         if ends[s] in fns:
             foreign_calls.add(ends[s])          # may run off its end
     prog = P3(fns, set(foreign), generated)
+    prog.switchable = args.switchable
     text = bytearray(im.n)
     for s, e in funcs:
         text[(s - im.base) >> 2:(e - im.base) >> 2] = b"\1" * ((e - s) >> 2)
@@ -586,7 +611,15 @@ def main():
     for s in sorted(generated):
         bodies[s] = prog.generate(fns[s])
     by_table = {n.arg for s, fn in fns.items() if s not in generated for n in fn.nodes if n.kind == "CALL" and n.arg in generated}
-    wrapped = sorted(s for s in generated if s in outside or s in by_table)
+    # Ordinary code that runs into the next function calls it by its name.
+    by_name = {nm: a for a, (_, nm) in slot_of.items() if a in generated}
+    named_calls = {}
+    for f, text in sources.items():
+        if not all(a in generated for a in slots.get(f, [0])):
+            for nm in re.findall(r"^\s*(\w+_0x[0-9a-f]+)\(rdram, ctx, runtime\)", text, re.M):
+                if nm in by_name:
+                    named_calls[nm] = by_name[nm]
+    wrapped = sorted(s for s in generated if args.switchable or s in outside or s in by_table or s in named_calls.values())
     if args.report:
         prog.report()
         for s, (own, given) in sorted(prog.roots.items()):
@@ -594,7 +627,7 @@ def main():
                 print(f"  {s:#x} reads {prog.names(own)} before setting it; handed over: {prog.names(given) or 'none'}")
         for x in sorted(prog.odd):
             print("  wanted after a foreign call: %#x (return address %#x) %s" % x)
-    write(args, prog, bodies, wrapped, slot_of, slots, own, register, ends)
+    write(args, prog, bodies, wrapped, named_calls, slot_of, slots, register, ends)
     print(f"{len(funcs)} functions: {len(generated)} generated ({len(wrapped)} with a table entry), "
           f"{len(fns) - len(generated)} only analysed, {len(foreign)} foreign; {len(prog.odd)} odd uses after foreign calls; "
           f"{sum(f.nsaves for f in fns.values() if f.s in generated)} register saves left out; "
@@ -607,7 +640,7 @@ def main():
         print(f"  foreign, {w.strip(': ')}: {len(l)}")
 
 
-def write(args, prog, bodies, wrapped, slot_of, slots, own, register, ends):
+def write(args, prog, bodies, wrapped, named_calls, slot_of, slots, register, ends):
     os.makedirs(args.out, exist_ok=True)
     keep = set()
 
@@ -637,8 +670,21 @@ def write(args, prog, bodies, wrapped, slot_of, slots, own, register, ends):
                       for t in sorted(prog.reached) if t in slot_of)
     calls += "\n" + "\n".join(f"void to_{t:06x}(R5900Context *c, u32 ra) {{ opt_icall(c, {t:#x}u, ra); }}"
                               for t in sorted(prog.reached) if t not in slot_of)
-    wraps = "\n".join(f"void {slot_of[s][1]}_opt(uint8_t *m, R5900Context *c, PS2Runtime *r) {{ opt_enter_from_table(m, c, r, fn_{s:06x}); }}"
+    wraps = "\n".join(f"void entry_{s:06x}(uint8_t *m, R5900Context *c, PS2Runtime *r) {{ opt_enter_from_table(m, c, r, fn_{s:06x}); }}"
                       for s in wrapped)
+    wraps += "".join(f"\nvoid {nm}(uint8_t *m, R5900Context *c, PS2Runtime *r) {{ entry_{s:06x}(m, c, r); }}" for nm, s in sorted(named_calls.items())
+                     if all(a in bodies for a in slots[nm]))
+    if args.switchable:
+        named_calls = {}
+        wraps = "\n".join(l for l in wraps.split("\n") if l.startswith("void entry_"))
+        wraps += "\n\nconst OptEntry g_optEntries[] = {\n" + "".join(f"    {{{s:#x}u, {slot_of[s][0]}u, entry_{s:06x}}},\n" for s in wrapped) + "    {0, 0, nullptr}};"
+        put("opt_table.cpp", f"// Generated by p3fes_opt.py.\n#include \"opt_functions.h\"\n\n{calls}\n\n{wraps}\n")
+        a, b = register.rsplit("    }\n};\nstatic const GeneratedFunctionTableInitializer", 1)
+        put("register_functions.cpp", a.replace("\nnamespace {", "\nvoid opt_choose_entries();\n\nnamespace {", 1) +
+            "        opt_choose_entries();\n    }\n};\nstatic const GeneratedFunctionTableInitializer" + b)
+        put("replaced.txt", "")
+        clean(args.out, keep)
+        return
     put("opt_table.cpp", f"// Generated by p3fes_opt.py.\n#include \"opt_functions.h\"\n\n{calls}\n\n{wraps}\n")
     # the function table with the new entries, and the ordinary files nothing uses any more
     decls, lines = [], register
@@ -646,18 +692,22 @@ def write(args, prog, bodies, wrapped, slot_of, slots, own, register, ends):
     w = set(wrapped)
     for s in bodies:
         slot, nm = slot_of[s]
-        new = f"{nm}_opt" if s in w else "opt_unexpected_entry"
+        new = f"entry_{s:06x}" if s in w else "opt_unexpected_entry"
         if s in w:
             decls.append(f"void {new}(uint8_t *, R5900Context *, PS2Runtime *);")
         lines = lines.replace(f"[{slot}] = {nm}; //", f"[{slot}] = {new}; //")
-        if len(slots[nm]) == 1:
+        if all(a in bodies for a in slots[nm]):
             gone.append(f"{nm}.cpp")
     decls.append("void opt_unexpected_entry(uint8_t *, R5900Context *, PS2Runtime *);")
     put("register_functions.cpp", lines.replace("\nnamespace {", "\n" + "\n".join(decls) + "\n\nnamespace {", 1))
-    put("replaced.txt", "".join(f"{g}\n" for g in sorted(gone)))
-    for f in os.listdir(args.out):
+    put("replaced.txt", "".join(f"{g}\n" for g in sorted(set(gone))))
+    clean(args.out, keep)
+
+
+def clean(out, keep):
+    for f in os.listdir(out):
         if f not in keep and (f.startswith("opt_") and f.endswith(".cpp")):
-            os.remove(os.path.join(args.out, f))
+            os.remove(os.path.join(out, f))
 
 
 if __name__ == "__main__":

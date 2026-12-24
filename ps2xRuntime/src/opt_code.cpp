@@ -79,3 +79,31 @@ void opt_unexpected_entry(uint8_t *, R5900Context *c, PS2Runtime *)
     std::fflush(stderr);
     std::abort();
 }
+
+void opt_choose_entries()
+{
+#if defined(PS2X_OPT_SWITCHABLE)
+    const char *ranges = std::getenv("P3FES_OPT_RANGE");
+    unsigned used = 0;
+    for (const OptEntry *e = g_optEntries; e->function; ++e)
+    {
+        bool in = ranges == nullptr;
+        for (const char *p = ranges; p && *p && !in; p += *p == ',')
+        {
+            char *end;
+            const unsigned long a = std::strtoul(p, &end, 16);
+            const unsigned long b = *end == '-' ? std::strtoul(end + 1, &end, 16) : a + 4;
+            in = e->address >= a && e->address < b;
+            if (end == p)
+                break;
+            p = end;
+        }
+        if (in)
+        {
+            g_ps2RecompiledFunctionTable[e->slot] = e->function;
+            ++used;
+        }
+    }
+    std::fprintf(stderr, "[opt] %u optimised functions in use\n", used);
+#endif
+}

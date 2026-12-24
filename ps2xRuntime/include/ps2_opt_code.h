@@ -163,6 +163,28 @@ OPT_INLINE u64 opt_sdr(u32 a, u64 m, u64 v)
 #define vq_madd_bc(acc, a, b, k) vq_add(acc, vq_mul_bc(a, b, k))
 #define vq_msub_bc(acc, a, b, k) vq_sub(acc, vq_mul_bc(a, b, k))
 
+OPT_INLINE vq4 opt_vmax(vq4 a, vq4 b) { return (vq4)_mm_max_ps((__m128)a, (__m128)b); }
+OPT_INLINE vq4 opt_vmin(vq4 a, vq4 b) { return (vq4)_mm_min_ps((__m128)a, (__m128)b); }
+#define vq_max opt_vmax
+#define vq_min opt_vmin
+OPT_INLINE vq4 opt_vabs(vq4 a)
+{
+    const __m128i v = _mm_castps_si128((__m128)a);
+    const __m128i denormal = _mm_cmpeq_epi32(_mm_and_si128(v, _mm_set1_epi32(0x7F800000)), _mm_setzero_si128());
+    return (vq4)_mm_castsi128_ps(_mm_andnot_si128(denormal, _mm_and_si128(v, _mm_set1_epi32(0x7FFFFFFF))));
+}
+#define vq_abs opt_vabs
+OPT_INLINE vq4 opt_ftoi(vq4 a, float scale)
+{
+    const __m128 v = _mm_mul_ps((__m128)a, _mm_set1_ps(scale));
+    const __m128i over = _mm_andnot_si128(_mm_srai_epi32(_mm_castps_si128(v), 31),
+                                          _mm_castps_si128(_mm_cmpnlt_ps(v, _mm_set1_ps(2147483648.0f))));
+    return (vq4)_mm_castsi128_ps(_mm_xor_si128(_mm_cvttps_epi32(v), over));
+}
+OPT_INLINE float opt_vdiv(R5900Context *c, float a, float b) { return ps2VuDivide(c->vu0_status, a, b); }
+OPT_INLINE float opt_vsqrt(R5900Context *c, float a) { return ps2VuSqrt(c->vu0_status, a); }
+OPT_INLINE float opt_vrsqrt(R5900Context *c, float a, float b) { return ps2VuRsqrt(c->vu0_status, a, b); }
+
 // ---- calls
 // Through the function table: runtime stubs, functions native code may replace and those of the ordinary generator.
 OPT_INLINE void opt_table_call(R5900Context *c, u32 slot, u32 target, u32 ra)
@@ -192,3 +214,12 @@ OPT_INLINE void opt_enter_from_table(u8 *rdram, R5900Context *c, PS2Runtime *run
     c->pc = ra;
 }
 void opt_unexpected_entry(uint8_t *rdram, R5900Context *c, PS2Runtime *runtime);
+
+// p3fes_opt.py --switchable: what may take the place of the ordinary code, chosen by P3FES_OPT_RANGE.
+struct OptEntry
+{
+    uint32_t address, slot;
+    void (*function)(uint8_t *, R5900Context *, PS2Runtime *);
+};
+extern const OptEntry g_optEntries[];
+void opt_choose_entries();
