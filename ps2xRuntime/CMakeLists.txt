@@ -578,13 +578,20 @@ target_sources(ps2_runtime PRIVATE
     ${KERNEL_SRC_FILES}
 )
 
+# Where the recompiled code is. Code generated with PS2RECOMP_EE_STACKS=1 needs PS2X_EE_STACK_CODE=ON and code
+# generated without it needs OFF.
+set(PS2X_RUNNER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/runner" CACHE PATH "Directory of the recompiled code")
+option(PS2X_EE_STACK_CODE "The recompiled code runs each guest context on its own host stack" OFF)
+if(PS2X_EE_STACK_CODE)
+    target_compile_definitions(ps2_runtime PUBLIC PS2X_EE_STACK_CODE=1)
+endif()
 file(GLOB RUNNER_SRC_FILES CONFIGURE_DEPENDS
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/runner/*.cpp"
+    "${PS2X_RUNNER_DIR}/*.cpp"
 )
 
-set(RUNNER_MAIN_CPP "${CMAKE_CURRENT_SOURCE_DIR}/src/runner/main.cpp")
+set(RUNNER_MAIN_CPP "${PS2X_RUNNER_DIR}/main.cpp")
 set(ROOT_MAIN_CPP "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp")
-set(PS2X_REGISTER_FUNCTIONS_CPP "${CMAKE_CURRENT_SOURCE_DIR}/src/runner/register_functions.cpp")
+set(PS2X_REGISTER_FUNCTIONS_CPP "${PS2X_RUNNER_DIR}/register_functions.cpp")
 
 if(EXISTS "${RUNNER_MAIN_CPP}")
     list(APPEND RUNNER_SRC_FILES "${RUNNER_MAIN_CPP}")

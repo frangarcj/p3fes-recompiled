@@ -900,6 +900,13 @@ void EeScheduler::run()
             {
                 const int id = running->id;
                 const size_t depth = running->invocations.size();
+                if (ee_fibers::kStackCode && !parked && (getRegU32(&context, 29) & ~PS2_RAM_MASK) != 0u)
+                {
+                    std::fprintf(stderr, "[ee-fiber] thread %d starts at 0x%08X with its stack outside main RAM (0x%08X)\n", id,
+                                 context.pc, getRegU32(&context, 29));
+                    std::fflush(stderr);
+                    std::abort();
+                }
                 ee_fibers::run(function, m_rdram, &context, &m_runtime);
                 // The guest may have ended its own thread, and its context with it.
                 const GuestThread *after = thread(id);

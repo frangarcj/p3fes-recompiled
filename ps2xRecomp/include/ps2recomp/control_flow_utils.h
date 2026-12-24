@@ -4,6 +4,7 @@
 #include "ps2recomp/instructions.h"
 #include "ps2recomp/types.h"
 
+#include <cstdlib>
 #include <cstdint>
 #include <string_view>
 
@@ -19,6 +20,19 @@ namespace ps2recomp
     // needs the guest PC and branch-delay state stored in the context first.
     // Plain RAM accesses are not listed: their out-of-line path stores the PC
     // itself through PS2_SYNC_PC.
+    // PS2RECOMP_EE_STACKS=1: code for a runtime where every guest context has a host stack of its own (built with
+    // PS2X_EE_STACK_CODE). A guest that waits or is preempted keeps its host frames, so no function is ever re-entered
+    // half way and a call always comes back finished: there is no resume switch and nothing is checked after a call.
+    inline bool eeStackCode() noexcept
+    {
+        static const bool on = []
+        {
+            const char *value = std::getenv("PS2RECOMP_EE_STACKS");
+            return value != nullptr && value[0] == '1';
+        }();
+        return on;
+    }
+
     inline bool translationObservesGuestPc(std::string_view code) noexcept
     {
         static constexpr std::string_view markers[] = {

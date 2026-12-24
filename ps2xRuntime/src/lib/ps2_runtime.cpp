@@ -1645,6 +1645,8 @@ bool PS2Runtime::replaceFunction(uint32_t address, RecompiledFunction func)
         return false;
     }
 
+    if (ee_fibers::kStackCode && g_functionTable.table[slot] == nullptr)
+        std::fprintf(stderr, "[function-table] 0x%08X is not the start of a function: a hook there only runs if something jumps to it\n", address);
     g_functionTable.table[slot] = func;
     return true;
 }
@@ -2418,7 +2420,7 @@ void PS2Runtime::handleSyscall(uint8_t *rdram, R5900Context *ctx, uint32_t encod
                                    ? encodedSyscallId
                                    : getRegU32(ctx, 3); // $v1 / $3 is the EE kernel syscall number
 
-    if (ee_fibers::canPark(ctx))
+    if (ee_fibers::kStackCode ? ee_fibers::isCurrent(ctx) : ee_fibers::canPark(ctx))
     {
         // A syscall that blocks or yields throws out of the kernel code only as far as here: the generated code that
         // made it waits on its own stack and goes on after the syscall.
@@ -3116,6 +3118,8 @@ namespace
     PS2Runtime::RecompiledFunction g_perfFrameOriginal = nullptr;
     void perfFrameTrampoline(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (ee_fibers::kStackCode) // every call goes through the table and none through the dispatcher
+            ps2_perf::guestEntry(g_perfFramePc.load(std::memory_order_relaxed));
         g_perfFrameOriginal(rdram, ctx, runtime);
     }
 }
@@ -3183,6 +3187,78 @@ bool PS2Runtime::eeCheckpointSlow(uint32_t cycles) noexcept
     }
     if (due) ++m_eeCheckpointSerial;
     return due;
+}
+
+void PS2Runtime::eeCheckpointStack(uint32_t cycles)
+{
+    // On a guest's own stack the visit has been made by the time this returns, unless the stack has to unwind.
+    if (eeCheckpointSlow(cycles) && ee_fibers::onFiber())
+        throw EeDispatcherTransfer{};
+}
+
+void PS2Runtime::eeWaitTransferred(R5900Context *ctx, uint32_t resumePc)
+{
+    if (!ee_fibers::isCurrent(ctx))
+    {
+        // A temporary context that a native hook made: the scheduler does not know it.
+        std::fprintf(stderr, "[ee-fiber] a guest call from native code waits at 0x%08X\n", resumePc);
+        throw EeDispatcherTransfer{};
+    }
+    // The thread may be gone or have been sent elsewhere.
+    if (!parkGuest(m_eeCheckpointSerial) || ctx->pc != resumePc)
+        throw EeDispatcherTransfer{};
+}
+
+void PS2Runtime::eeGuestCall(uint8_t *rdram, R5900Context *ctx, uint32_t targetPc, uint32_t returnPc)
+{
+    ctx->pc = targetPc;
+    // Bounds call chains without loops; the callee charges its own entry.
+    if (__builtin_expect(m_eeBudget <= 0, 0))
+        eeCheckpointStack(0u);
+    uint32_t slot = 0u;
+    RecompiledFunction function = generatedFunctionTableSlot(targetPc, slot) ? g_functionTable.table[slot] : nullptr;
+    if (__builtin_expect(function == nullptr, 0))
+    {
+        reportMissingFunction(rdram, ctx, targetPc, returnPc - 8u, GuestBranchKind::IndirectCall, "JALR");
+        if (missingFunctionPolicy() == MissingFunctionPolicy::SkipCallDebug)
+            return;
+        ctx->pc = targetPc;
+        throw EeDispatcherTransfer{};
+    }
+    const uint32_t sample = g_ps2EeSampleCurrent.load(std::memory_order_relaxed);
+    if (ps2_ee_sample::enabled())
+        g_ps2EeSampleCurrent.store(targetPc, std::memory_order_relaxed);
+    function(rdram, ctx, this);
+    if (ps2_ee_sample::enabled())
+        g_ps2EeSampleCurrent.store(sample, std::memory_order_relaxed);
+}
+
+void PS2Runtime::eeGuestJump(uint8_t *rdram, R5900Context *ctx, uint32_t targetPc)
+{
+    ctx->pc = targetPc;
+    if (__builtin_expect(m_eeBudget <= 0, 0))
+        eeCheckpointStack(0u);
+    uint32_t slot = 0u;
+    RecompiledFunction function = generatedFunctionTableSlot(targetPc, slot) ? g_functionTable.table[slot] : nullptr;
+    if (__builtin_expect(function == nullptr, 0))
+    {
+        reportMissingFunction(rdram, ctx, targetPc, 0u, GuestBranchKind::IndirectJump, "JR");
+        ctx->pc = targetPc;
+        throw EeDispatcherTransfer{};
+    }
+    // Jumps nest on the host stack and nothing below goes on until the last one returns, so a chain without end would
+    // eat it. None is known; the stack's guard words would tell too, but later and less clearly.
+    if (++ee_fibers::tailDepth > 1024)
+    {
+        std::fprintf(stderr, "[ee-fiber] 1024 nested guest jumps, the last to 0x%08X\n", targetPc);
+        std::fflush(stderr);
+        std::abort();
+    }
+    struct Guard
+    {
+        ~Guard() { --ee_fibers::tailDepth; }
+    } guard;
+    function(rdram, ctx, this);
 }
 
 [[noreturn]] void PS2Runtime::eeWaitVSyncTicks(uint32_t ticks, uint32_t resumePc)

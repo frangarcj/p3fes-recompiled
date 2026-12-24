@@ -106,8 +106,15 @@ namespace ps2recomp
             ss << "        default: break;\n";
             ss << "    }\n\n";
         }
-        ss << "    ctx->pc = 0x" << std::hex << function.start << "u;\n"
-           << std::dec;
+        if (eeStackCode())
+        {
+            ss << "    PS2_EE_ENTER();\n";
+        }
+        else
+        {
+            ss << "    ctx->pc = 0x" << std::hex << function.start << "u;\n"
+               << std::dec;
+        }
         ss << "\n";
 
         bool lastInstructionWasControlFlow = false;
@@ -227,6 +234,10 @@ namespace ps2recomp
                     ss << "\n";
 
                     updateConstantRegisters(inst, constantRegisters);
+                    if (inst.opcode == OPCODE_SPECIAL && inst.function == SPECIAL_SYSCALL)
+                    {
+                        constantRegisters.clear();
+                    }
                 }
             }
             catch (const std::exception &e)
@@ -245,8 +256,16 @@ namespace ps2recomp
         // Fallthrough with no terminating branch: publish the next PC so the EE dispatcher does not re-enter this function.
         if (!instructions.empty() && !lastInstructionWasControlFlow)
         {
-            ss << "    ctx->pc = 0x" << std::hex << function.end << "u;\n"
-               << std::dec;
+            if (eeStackCode())
+            {
+                ss << "    runtime->eeGuestJump(rdram, ctx, 0x" << std::hex << function.end << "u); return;\n"
+                   << std::dec;
+            }
+            else
+            {
+                ss << "    ctx->pc = 0x" << std::hex << function.end << "u;\n"
+                   << std::dec;
+            }
         }
 
         ss << "}\n";

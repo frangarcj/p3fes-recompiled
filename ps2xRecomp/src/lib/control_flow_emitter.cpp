@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <fmt/format.h>
 #include <sstream>
+#include <stdexcept>
 #include <utility>
 
 namespace ps2recomp
@@ -186,6 +187,21 @@ namespace ps2recomp
 
     void ControlFlowEmitter::emitInternalTarget(uint32_t target, uint32_t sourcePc, std::string_view indent)
     {
+        if (eeStackCode())
+        {
+            // Only a branch that is entered at its delay slot looks at the pc (emitResumeFromDelaySlotEntry).
+            if (m_analysisResult.delaySlots.contains(target))
+            {
+                m_ss << fmt::format("{}ctx->pc = 0x{:X}u;\n", indent, target);
+            }
+            if (target <= sourcePc && !isCallLikeEdge())
+            {
+                m_ss << fmt::format("{}PS2_EE_CHECKPOINT();\n", indent);
+            }
+            m_ss << fmt::format("{}goto label_{:x};\n", indent, target);
+            return;
+        }
+
         m_ss << fmt::format("{}ctx->pc = 0x{:X}u;\n", indent, target);
         if (target <= sourcePc && !isCallLikeEdge())
         {
@@ -204,6 +220,19 @@ namespace ps2recomp
                                                        std::string_view indent,
                                                        bool returnOnTransfer)
     {
+        if (eeStackCode())
+        {
+            if (runtimeKind == "DirectCall" || runtimeKind == "IndirectCall")
+            {
+                m_ss << fmt::format("{}runtime->eeGuestCall(rdram, ctx, {}, 0x{:X}u);\n", indent, targetExpression, returnPc);
+            }
+            else
+            {
+                m_ss << fmt::format("{}runtime->eeGuestJump(rdram, ctx, {}); return;\n", indent, targetExpression);
+            }
+            return;
+        }
+
         m_ss << fmt::format(
             "{}if (!runtime->dispatchGuestBranch(rdram, ctx, {}, 0x{:X}u, 0x{:X}u, PS2Runtime::GuestBranchKind::{}, \"{}\")) {{\n",
             indent,
@@ -266,6 +295,12 @@ namespace ps2recomp
     {
         const bool isReturn = kind == RegisterBranchKind::Jump && rsReg == 31u;
 
+        if (isReturn && eeStackCode())
+        {
+            m_ss << indent << "return;\n";
+            return;
+        }
+
         if (isReturn)
         {
             m_ss << indent << "#if defined(PS2X_STRICT_RETURN_DIAGNOSTICS) && PS2X_STRICT_RETURN_DIAGNOSTICS\n";
@@ -302,6 +337,11 @@ namespace ps2recomp
         if (resolvedSyscallName.empty() && resolvedStubName.empty())
         {
             return false;
+        }
+
+        if (eeStackCode())
+        {
+            throw std::runtime_error("PS2RECOMP_EE_STACKS does not support relocation calls");
         }
 
         const bool isSyscall = !resolvedSyscallName.empty();
@@ -348,6 +388,10 @@ namespace ps2recomp
         // ctx->pc != its return address) and the whole chain was re-entered through the dispatcher's resume switch,
         // once per tree node (RenderWare frame hierarchy sync, world sector walks, qsort ...).
         const bool selfCall = kind == StaticBranchKind::Call && target == m_function.start;
+        if (eeStackCode() && kind == StaticBranchKind::Call && isInternalTarget(target) && !selfCall)
+        {
+            throw std::runtime_error("PS2RECOMP_EE_STACKS: call into the middle of the same function");
+        }
         if (isInternalTarget(target) && !selfCall)
         {
             emitInternalTarget(target, branchPc(), "    ");
@@ -355,6 +399,12 @@ namespace ps2recomp
         }
 
         m_ss << fmt::format("    ctx->pc = 0x{:X}u;\n", target);
+
+        if (eeStackCode() && kind == StaticBranchKind::Call && !m_gen.getFunctionName(target).empty())
+        {
+            m_ss << fmt::format("    PS2_CALL_STACK({}u, 0x{:X}u);\n", (target - m_gen.functionTableBase()) >> 2, target);
+            return;
+        }
 
         if (kind == StaticBranchKind::Call && emitRelocationCallIfAvailable(kind, "    "))
         {
@@ -494,6 +544,17 @@ namespace ps2recomp
                                      static_cast<int64_t>(offsetBytes));
     }
 
+    void ControlFlowEmitter::emitBranchOut(uint32_t target, std::string_view indent)
+    {
+        if (eeStackCode())
+        {
+            m_ss << fmt::format("{}runtime->eeGuestJump(rdram, ctx, 0x{:X}u); return;\n", indent, target);
+            return;
+        }
+        m_ss << fmt::format("{}ctx->pc = 0x{:X}u;\n", indent, target);
+        m_ss << indent << "return;\n";
+    }
+
     void ControlFlowEmitter::emitConditionalBranch()
     {
         const uint32_t target = conditionalBranchTarget();
@@ -537,8 +598,7 @@ namespace ps2recomp
             }
             else
             {
-                m_ss << fmt::format("            ctx->pc = 0x{:X}u;\n", target);
-                m_ss << "            return;\n";
+                emitBranchOut(target, "            ");
             }
             m_ss << "        }\n";
         }
@@ -558,8 +618,7 @@ namespace ps2recomp
             }
             else
             {
-                m_ss << fmt::format("            ctx->pc = 0x{:X}u;\n", target);
-                m_ss << "            return;\n";
+                emitBranchOut(target, "            ");
             }
             m_ss << "        }\n";
         }
@@ -583,6 +642,21 @@ namespace ps2recomp
 
     void ControlFlowEmitter::emitFinalFallthrough()
     {
+        if (eeStackCode())
+        {
+            // Running off the end of the function goes on in the next one, unless this was a jump.
+            const bool jump = m_branchInst.opcode == OPCODE_J ||
+                              (m_branchInst.opcode == OPCODE_SPECIAL && m_branchInst.function == SPECIAL_JR);
+            if (fallthroughPc() >= m_analysisResult.instructionsEnd && !jump)
+            {
+                m_ss << fmt::format("    runtime->eeGuestJump(rdram, ctx, 0x{:X}u); return;\n", fallthroughPc());
+            }
+            else
+            {
+                m_ss << "    ;\n"; // a label may come right before
+            }
+            return;
+        }
         m_ss << fmt::format("    ctx->pc = 0x{:X}u;\n", fallthroughPc());
     }
 
@@ -590,7 +664,10 @@ namespace ps2recomp
     {
         (void)m_function;
         emitResumeFromDelaySlotEntry();
-        m_ss << fmt::format("    ctx->pc = 0x{:X}u;\n", branchPc());
+        if (!eeStackCode())
+        {
+            m_ss << fmt::format("    ctx->pc = 0x{:X}u;\n", branchPc());
+        }
 
         if (m_branchInst.opcode == OPCODE_J || m_branchInst.opcode == OPCODE_JAL)
         {

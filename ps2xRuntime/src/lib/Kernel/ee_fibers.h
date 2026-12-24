@@ -17,6 +17,14 @@ namespace ee_fibers
 {
     [[nodiscard]] bool enabled();
 
+    // The recompiled code was generated with PS2RECOMP_EE_STACKS=1 and cannot be re-entered half way: always on, and
+    // a guest that leaves its stack through an EeDispatcherTransfer does not come back to where it was.
+#if defined(PS2X_EE_STACK_CODE)
+    inline constexpr bool kStackCode = true;
+#else
+    inline constexpr bool kStackCode = false;
+#endif
+
     // Executor side. Runs `function` on a fiber, or goes on with the parked one of this context. Comes back when the
     // guest parks (true) or its host stack is empty (false). Exceptions other than EeDispatcherTransfer pass through.
     bool run(PS2Runtime::RecompiledFunction function, uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
@@ -28,6 +36,7 @@ namespace ee_fibers
     // Guest side.
     // True on the fiber of this very context (not of a temporary one a native hook made).
     [[nodiscard]] bool canPark(const R5900Context *ctx);
+    [[nodiscard]] bool isCurrent(const R5900Context *ctx); // canPark, whatever atomicDepth says
     [[nodiscard]] bool onFiber();
     // Back to the executor. False if the fiber has to unwind instead of going on.
     [[nodiscard]] bool park();

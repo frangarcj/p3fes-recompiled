@@ -1,3 +1,4 @@
+#include "ps2recomp/control_flow_utils.h"
 #include "ps2recomp/ps2_recompiler.h"
 #include "ps2recomp/instructions.h"
 #include "ps2recomp/types.h"
@@ -1259,6 +1260,16 @@ namespace ps2recomp
                 m_codeGenerator->setBootstrapInfo(m_bootstrapInfo);
             }
 
+            uint32_t functionTableBase = UINT32_MAX;
+            for (const auto &function : m_functions)
+            {
+                if (function.isRecompiled || function.isStub || function.isSkipped)
+                {
+                    functionTableBase = std::min(functionTableBase, function.start);
+                }
+            }
+            m_codeGenerator->setFunctionTableBase(functionTableBase);
+
             m_generatedStubs.clear();
             for (const auto &function : m_functions)
             {
@@ -1308,6 +1319,18 @@ namespace ps2recomp
                         }
                     }
 
+                    if (eeStackCode())
+                    {
+                        // The handler may leave through an EeDispatcherTransfer to wait: the wait happens here.
+                        std::string text = stub.str();
+                        const std::string marker = "    ctx->pc = getRegU32(ctx, 31);\n    ";
+                        const size_t body = text.find(marker) + marker.size();
+                        text = text.substr(0, body) + "PS2_HLE_CALL(" + text.substr(body);
+                        const size_t last = text.rfind(';');
+                        text.replace(last, std::string::npos, ");");
+                        stub.str(text);
+                        stub.seekp(0, std::ios::end);
+                    }
                     stub << "\n}";
                     m_generatedStubs[function.start] = stub.str();
                 }

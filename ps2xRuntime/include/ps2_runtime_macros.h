@@ -869,6 +869,46 @@ extern std::atomic<uint32_t> g_ps2EeSampleCurrent;
         }                                                                                                 \
     } while (0)
 
+// Code generated with PS2RECOMP_EE_STACKS=1 (see PS2Runtime::eeCheckpoint). Calls go through the function table, so
+// runtime overrides need no test, and nothing is checked when they come back.
+#if defined(PS2X_EE_STACK_CODE)
+#define PS2_EE_ENTER() runtime->eeChargeCall()
+#endif
+#define PS2_EE_CHECKPOINT() runtime->eeCheckpoint()
+#define PS2_CALL_STACK(slot, target)                              \
+    do                                                            \
+    {                                                             \
+        PS2_SAMPLE_ENTER(target);                                 \
+        g_ps2RecompiledFunctionTable[slot](rdram, ctx, runtime);  \
+        PS2_SAMPLE_LEAVE();                                       \
+    } while (0)
+#define PS2_SP_LOAD(T, addr) (ps2HostLoad<T>(rdram + (uint32_t)(addr)))
+#define PS2_SP_STORE(T, addr, val) ps2HostStore<T>(rdram + (uint32_t)(addr), (T)(val))
+#define PS2_SP_READ8(addr) PS2_SP_LOAD(uint8_t, addr)
+#define PS2_SP_READ16(addr) PS2_SP_LOAD(uint16_t, addr)
+#define PS2_SP_READ32(addr) PS2_SP_LOAD(uint32_t, addr)
+#define PS2_SP_READ64(addr) PS2_SP_LOAD(uint64_t, addr)
+#define PS2_SP_READ128(addr) PS2_SP_LOAD(__m128i, (uint32_t)(addr) & ~0xFu)
+#define PS2_SP_WRITE8(addr, val) PS2_SP_STORE(uint8_t, addr, val)
+#define PS2_SP_WRITE16(addr, val) PS2_SP_STORE(uint16_t, addr, val)
+#define PS2_SP_WRITE32(addr, val) PS2_SP_STORE(uint32_t, addr, val)
+#define PS2_SP_WRITE64(addr, val) PS2_SP_STORE(uint64_t, addr, val)
+#define PS2_SP_WRITE128(addr, val) PS2_SP_STORE(__m128i, (uint32_t)(addr) & ~0xFu, val)
+
+template <typename T>
+static inline T ps2HostLoad(const uint8_t *address)
+{
+    T value;
+    std::memcpy(&value, address, sizeof(T));
+    return value;
+}
+
+template <typename T>
+static inline void ps2HostStore(uint8_t *address, T value)
+{
+    std::memcpy(address, &value, sizeof(T));
+}
+
 // The generated code keeps the guest PC in a function-local constant
 // (ps2_cur_pc) and only stores it to the context on paths that can observe it.
 // Outside generated functions the name resolves to this empty tag instead.

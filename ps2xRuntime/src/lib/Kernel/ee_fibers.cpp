@@ -18,6 +18,9 @@
 #else
 #define PS2X_HAS_EE_FIBERS 0
 #endif
+#if defined(PS2X_EE_STACK_CODE) && !PS2X_HAS_EE_FIBERS
+#error "PS2X_EE_STACK_CODE needs ee_fibers for this processor"
+#endif
 
 #if PS2X_HAS_EE_FIBERS
 extern "C" void ps2xFiberSwap(void **saveSp, void *loadSp);
@@ -236,7 +239,7 @@ namespace ee_fibers
         static const bool on = []
         {
             const char *v = std::getenv("PS2X_EE_FIBERS");
-            const bool value = v && *v && *v != '0';
+            const bool value = kStackCode || (v && *v && *v != '0');
             if (value)
                 std::fprintf(stderr, "[ee-fiber] guest contexts run on their own host stacks (%u KB each)\n", static_cast<unsigned>(stackBytes() / 1024u));
             return value;
@@ -249,6 +252,7 @@ namespace ee_fibers
 
     bool onFiber() { return g_current != nullptr; }
     bool canPark(const R5900Context *ctx) { return g_current != nullptr && g_current->ctx == ctx && atomicDepth == 0; }
+    bool isCurrent(const R5900Context *ctx) { return g_current != nullptr && g_current->ctx == ctx; }
     bool parked(const R5900Context *ctx) { return !g_parked.empty() && g_parked.contains(ctx); }
     void noteUnwind() { ++g_stats.unwinds; }
 
