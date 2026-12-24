@@ -12,6 +12,7 @@
 #include "runtime/ee_scheduler.h"
 #include "ThreadNaming.h"
 #include "Kernel/Stubs/Audio.h"
+#include "Kernel/ee_fibers.h"
 #include "Kernel/Stubs/GS.h"
 #include "Kernel/Stubs/MPEG.h"
 #include "ps2_host_backend.h"
@@ -2261,19 +2262,18 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
         // be re-entered through its resume switch (RenderWare's pipeline callbacks did this ~20 times a frame, five
         // levels each). Only guest code on the EE thread gets here, so a plain counter bounds jump chains that never
         // return (state machines); past the bound, and when a checkpoint is due (above), the old path is taken.
-        static int s_tailDepth = 0;
         static const bool tailCalls = []
         {
             const char *v = std::getenv("PS2X_TAIL_CALLS");
             return !v || v[0] != '0';
         }();
         ctx->pc = targetPc;
-        if (tailCalls && s_tailDepth < 32)
+        if (tailCalls && ee_fibers::tailDepth < 32)
         {
             struct DepthGuard
             {
-                DepthGuard() { ++s_tailDepth; }
-                ~DepthGuard() { --s_tailDepth; }
+                DepthGuard() { ++ee_fibers::tailDepth; }
+                ~DepthGuard() { --ee_fibers::tailDepth; }
             } guard;
             RecompiledFunction tailFn = lookupFunction(targetPc);
             tailFn(rdram, ctx, this);
@@ -2399,6 +2399,8 @@ void PS2Runtime::vu0StartMicroProgram(uint8_t *rdram, R5900Context *ctx, uint32_
     executeVU0Microprogram(rdram, ctx, address);
 }
 
+static bool parkGuest(uint64_t &checkpointSerial) noexcept;
+
 void PS2Runtime::handleSyscall(uint8_t *rdram, R5900Context *ctx)
 {
     handleSyscall(rdram, ctx, 0);
@@ -2416,7 +2418,30 @@ void PS2Runtime::handleSyscall(uint8_t *rdram, R5900Context *ctx, uint32_t encod
                                    ? encodedSyscallId
                                    : getRegU32(ctx, 3); // $v1 / $3 is the EE kernel syscall number
 
-    if (ps2_syscalls::dispatchNumericSyscall(syscallId, rdram, ctx, this))
+    if (ee_fibers::canPark(ctx))
+    {
+        // A syscall that blocks or yields throws out of the kernel code only as far as here: the generated code that
+        // made it waits on its own stack and goes on after the syscall.
+        const uint32_t resumePc = ctx->pc;
+        bool transferred = false;
+        try
+        {
+            if (ps2_syscalls::dispatchNumericSyscall(syscallId, rdram, ctx, this))
+                return;
+        }
+        catch (const EeDispatcherTransfer &)
+        {
+            transferred = true;
+        }
+        if (transferred)
+        {
+            // The thread may be gone (ExitThread) or have been sent elsewhere: then the old way, from ctx->pc.
+            if (!parkGuest(m_eeCheckpointSerial) || ctx->pc != resumePc)
+                throw EeDispatcherTransfer{};
+            return;
+        }
+    }
+    else if (ps2_syscalls::dispatchNumericSyscall(syscallId, rdram, ctx, this))
     {
         return;
     }
@@ -3095,6 +3120,20 @@ namespace
     }
 }
 
+// Leaves the guest's host stack where it is and goes to the scheduler. Other guest contexts run meanwhile: what the
+// callers on this stack compare against (dispatchGuestBranch) is put back. False: this stack has to unwind.
+static bool parkGuest(uint64_t &checkpointSerial) noexcept
+{
+    const uint64_t savedCheckpointSerial = checkpointSerial;
+    const uint32_t savedJumpSerial = g_guestJumpSerial.load(std::memory_order_relaxed);
+    const uint32_t savedSample = g_ps2EeSampleCurrent.load(std::memory_order_relaxed);
+    const bool goOn = ee_fibers::park();
+    checkpointSerial = savedCheckpointSerial;
+    g_guestJumpSerial.store(savedJumpSerial, std::memory_order_relaxed);
+    g_ps2EeSampleCurrent.store(savedSample, std::memory_order_relaxed);
+    return goOn;
+}
+
 bool PS2Runtime::eeCheckpointSlow(uint32_t cycles) noexcept
 {
 #if defined(PLATFORM_VITA) && defined(PS2X_VITA_LIBPERF)
@@ -3132,6 +3171,16 @@ bool PS2Runtime::eeCheckpointSlow(uint32_t cycles) noexcept
     m_eeBudgetStart = m_eeQuantum;
     m_eeBudget = m_eeQuantum;
     const bool due = m_eeScheduler->checkpointDue(charged);
+    if (due && ee_fibers::onFiber())
+    {
+        if (ee_fibers::atomicDepth != 0)
+        {
+            m_eeBudgetStart = m_eeBudget = 0; // visit the scheduler at the first checkpoint outside
+            return false;
+        }
+        if (parkGuest(m_eeCheckpointSerial))
+            return false; // the scheduler has been visited: the caller just goes on
+    }
     if (due) ++m_eeCheckpointSerial;
     return due;
 }

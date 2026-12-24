@@ -1,3 +1,4 @@
+#include "../Kernel/ee_fibers.h"
 #include "p3fes_native_dialogue.h"
 #include "p3fes_native_frame_cuts.h"
 #include "p3fes_native_ui.h"
@@ -192,6 +193,7 @@ namespace p3fes_native_dialogue
         {
             if (!runtime->hasFunction(entry))
                 return false;
+            ee_fibers::Atomic atomicGuestCall;
             ctx->pc = entry;
             ctx->r[4] = _mm_set_epi64x(0, static_cast<int64_t>(static_cast<int32_t>(a0)));
             ctx->r[5] = _mm_set_epi64x(0, static_cast<int64_t>(static_cast<int32_t>(a1)));

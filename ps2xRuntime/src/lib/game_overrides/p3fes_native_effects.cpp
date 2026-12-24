@@ -1,3 +1,4 @@
+#include "../Kernel/ee_fibers.h"
 #include "p3fes_native_effects.h"
 
 #include "ps2_runtime.h"
@@ -297,6 +298,7 @@ namespace p3fes_native_effects
 
         float callGuestFloat(Env &env, uint32_t entry, float f12)
         {
+            ee_fibers::Atomic atomicGuestCall;
             R5900Context h = *env.ctx;
             h.pc = entry;
             h.f[12] = f12;

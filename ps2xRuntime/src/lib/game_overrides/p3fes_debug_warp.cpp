@@ -1,3 +1,4 @@
+#include "../Kernel/ee_fibers.h"
 #include "p3fes_debug_warp.h"
 
 #include "ps2_runtime.h"
@@ -334,6 +335,7 @@ namespace p3fes_debug_warp
         bool callGuest(GuestFunction function, uint8_t *rdram, R5900Context *source, PS2Runtime *runtime, uint32_t a0,
                        uint32_t a1, uint32_t a2, uint32_t a3, uint32_t &v0)
         {
+            ee_fibers::Atomic atomicGuestCall;
             R5900Context copy = *source;
             const uint32_t returnPc = getRegU32(source, 31);
             const uint32_t sp = getRegU32(source, 29);

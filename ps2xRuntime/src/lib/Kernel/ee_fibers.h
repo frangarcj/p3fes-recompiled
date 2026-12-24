@@ -1,0 +1,49 @@
+#pragma once
+
+#include "ps2_runtime.h"
+
+#include <cstdint>
+
+// A host stack for each guest context (PS2X_EE_FIBERS=1).
+//
+// Without this, a guest thread that blocks or is preempted loses its host stack: EeDispatcherTransfer unwinds it, or
+// the generated code returns level by level, and the thread is later re-entered through the resume switch of every
+// function. Here the guest runs on a stack of its own and the switch back to EeScheduler::run() leaves it in place.
+//
+// All fibers belong to the EE executor's host thread, and only one runs at a time. Code that does not know how to
+// park still works: its EeDispatcherTransfer unwinds the fiber down to its base and the context is re-entered at
+// ctx->pc, as before.
+namespace ee_fibers
+{
+    [[nodiscard]] bool enabled();
+
+    // Executor side. Runs `function` on a fiber, or goes on with the parked one of this context. Comes back when the
+    // guest parks (true) or its host stack is empty (false). Exceptions other than EeDispatcherTransfer pass through.
+    bool run(PS2Runtime::RecompiledFunction function, uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
+    // True if the context is suspended in the middle of a host call, whatever its pc says.
+    [[nodiscard]] bool parked(const R5900Context *ctx);
+    // The context is about to disappear or restart: a parked fiber is unwound, a running one will be when it parks.
+    void discard(const R5900Context *ctx);
+
+    // Guest side.
+    // True on the fiber of this very context (not of a temporary one a native hook made).
+    [[nodiscard]] bool canPark(const R5900Context *ctx);
+    [[nodiscard]] bool onFiber();
+    // Back to the executor. False if the fiber has to unwind instead of going on.
+    [[nodiscard]] bool park();
+    void noteUnwind();
+
+    // For native code that calls a guest function and relies on nothing else running until it is done: scheduler
+    // visits asked for by checkpoints wait until the outermost scope ends. A guest that blocks in it still unwinds.
+    extern int atomicDepth;
+    struct Atomic
+    {
+        Atomic() { ++atomicDepth; }
+        ~Atomic() { --atomicDepth; }
+        Atomic(const Atomic &) = delete;
+        Atomic &operator=(const Atomic &) = delete;
+    };
+
+    // Depth of nested guest tail calls (dispatchGuestBranch); each fiber has its own.
+    extern int tailDepth;
+}

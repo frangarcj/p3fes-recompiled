@@ -1,3 +1,4 @@
+#include "../Kernel/ee_fibers.h"
 #include "p3fes_native_frame_cuts.h"
 #include "p3fes_native_dialogue.h"
 #include "p3fes_native_ui.h"
@@ -934,6 +935,7 @@ namespace p3fes_native_frame_cuts
         // through runs the guest function to completion on the caller's context (the drawer itself never suspends).
         void uiRenderStateSink(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t state, uint32_t value)
         {
+            ee_fibers::Atomic atomicGuestCall;
             constexpr uint32_t kSentinel = 0xFFFFFFFCu;
             const bool probe = p3fes_native_ui::g_prof.mode != 0;
             const uint32_t begin = probe ? p3fes_native_ui::stamp() : 0u;
@@ -1381,6 +1383,7 @@ namespace p3fes_native_frame_cuts
         bool adxRunOriginalToReturnWith(GuestFunction original, uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime,
                                         uint32_t entryRa)
         {
+            ee_fibers::Atomic atomicGuestCall;
             original(rdram, ctx, runtime);
             for (uint32_t steps = 0u; ctx->pc != entryRa; ++steps)
             {

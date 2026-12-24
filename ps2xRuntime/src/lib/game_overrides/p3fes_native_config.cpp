@@ -1,3 +1,4 @@
+#include "../Kernel/ee_fibers.h"
 #include "p3fes_gameplay_options.h"
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
@@ -50,6 +51,7 @@ namespace
     // EE thread's gp and stack. The caller's live registers are never borrowed.
     void call(uint8_t *ram, PS2Runtime *runtime, R5900Context &local, uint32_t entry)
     {
+        ee_fibers::Atomic atomicGuestCall;
         constexpr uint32_t done = 0xFFFFFFFC;
         SET_GPR_U32(&local, 31, done);
         local.pc = entry;

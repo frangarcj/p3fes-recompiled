@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../Kernel/ee_fibers.h"
 #include "ps2_runtime.h"
 
 #include <cstdint>
@@ -27,6 +28,7 @@ namespace p3fes_guest_math_helper
         if (!rdram || !runtime.hasFunction(entry) || maxResumes == 0u)
             return result;
 
+        ee_fibers::Atomic atomicGuestCall;
         R5900Context helper = caller;
         const __m128i originalSp = helper.r[29];
         helper.pc = entry;

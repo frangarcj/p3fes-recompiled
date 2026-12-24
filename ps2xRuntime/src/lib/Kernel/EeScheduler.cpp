@@ -3,6 +3,7 @@
 #include <string>
 #include "runtime/ee_scheduler.h"
 #include "ee_clock_duration.h"
+#include "ee_fibers.h"
 
 #include "ps2_log.h"
 #include "runtime/ps2_perf.h"
@@ -517,6 +518,33 @@ namespace
     }
 }
 
+namespace
+{
+    // Host stacks (ee_fibers.h) are known by the address of their context, so an invocation must not move while it is
+    // on the list.
+    void pushInvocation(GuestThread &owner, GuestInvocation invocation)
+    {
+        if (ee_fibers::enabled())
+        {
+            constexpr size_t kMaxDepth = 16u;
+            if (owner.invocations.empty())
+                owner.invocations.reserve(kMaxDepth);
+            else if (owner.invocations.size() == owner.invocations.capacity())
+                throw std::runtime_error("EE invocations nested too deep");
+        }
+        owner.invocations.push_back(std::move(invocation));
+    }
+
+    void discardHostStacks(GuestThread &item)
+    {
+        if (!ee_fibers::enabled())
+            return;
+        for (auto it = item.invocations.rbegin(); it != item.invocations.rend(); ++it)
+            ee_fibers::discard(&it->context);
+        ee_fibers::discard(&item.context);
+    }
+}
+
 EeScheduler::EeScheduler(PS2Runtime &runtime)
     : m_runtime(runtime)
 {
@@ -534,6 +562,10 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     p3fes_scene_forward::active.store(false, std::memory_order_relaxed);
     m_rdram = rdram;
     m_readyQueues = {};
+    for (auto &[id, item] : m_threads)
+    {
+        discardHostStacks(item);
+    }
     m_threads.clear();
     m_semaphores.clear();
     m_eventFlags.clear();
@@ -677,7 +709,7 @@ void EeScheduler::run()
                 {
                     SET_GPR_U32(&invocation.context, 29, invocationStackTop());
                 }
-                owner->invocations.push_back(std::move(invocation));
+                pushInvocation(*owner, std::move(invocation));
             }
         }
 
@@ -731,7 +763,10 @@ void EeScheduler::run()
 
         publishDebugContext(context);
 
-        if (context.pc == 0u)
+        // In the middle of a host call: its pc only says where it was last written.
+        const bool parked = ee_fibers::enabled() && ee_fibers::parked(&context);
+
+        if (!parked && context.pc == 0u)
         {
             if (!running->invocations.empty())
             {
@@ -774,11 +809,11 @@ void EeScheduler::run()
             {
                 SET_GPR_U32(&invocation.context, 29, invocationStackTop());
             }
-            running->invocations.push_back(std::move(invocation));
+            pushInvocation(*running, std::move(invocation));
             continue;
         }
 
-        if (!m_runtime.hasFunction(context.pc))
+        if (!parked && !m_runtime.hasFunction(context.pc))
         {
             if (!running->invocations.empty())
             {
@@ -797,7 +832,7 @@ void EeScheduler::run()
             }
             continue;
         }
-        PS2Runtime::RecompiledFunction function = m_runtime.lookupFunction(context.pc);
+        PS2Runtime::RecompiledFunction function = parked ? nullptr : m_runtime.lookupFunction(context.pc);
 
         if (checkpointDue(kGuestDispatchCycles))
         {
@@ -853,12 +888,24 @@ void EeScheduler::run()
                     }
                 }
             }
-            ps2_perf::guestEntry(context.pc);
+            if (!parked)
+                ps2_perf::guestEntry(context.pc);
             // The EE sampler's "current function" word is not unwound when a
             // thread leaves through a scheduler transfer; every dispatch
             // starts from the function that is actually (re)entered.
             g_ps2EeSampleCurrent.store(context.pc, std::memory_order_relaxed);
             loadSharedVu0Random(context);
+            bool contextAlive = true;
+            if (ee_fibers::enabled())
+            {
+                const int id = running->id;
+                const size_t depth = running->invocations.size();
+                ee_fibers::run(function, m_rdram, &context, &m_runtime);
+                // The guest may have ended its own thread, and its context with it.
+                const GuestThread *after = thread(id);
+                contextAlive = after != nullptr && after->invocations.size() >= depth;
+            }
+            else
 #if defined(PS2X_P3FES_FRAME_TRACE)
             {
                 p3fes_frame_trace::GuestScope frameTraceScope(context.pc, 0u, true);
@@ -867,7 +914,8 @@ void EeScheduler::run()
 #else
             function(m_rdram, &context, &m_runtime);
 #endif
-            saveSharedVu0Random(context);
+            if (contextAlive)
+                saveSharedVu0Random(context);
             m_guestExecuting.store(false, std::memory_order_release);
             m_insideInterrupt = false;
         }
@@ -1872,7 +1920,7 @@ void EeScheduler::queueInvocation(GuestInvocation invocation)
         SET_GPR_U32(&invocation.context, 29, invocationStackTop());
     }
     invocation.sequence = ++m_invocationSequence;
-    owner->invocations.push_back(std::move(invocation));
+    pushInvocation(*owner, std::move(invocation));
     logHandoff("invoke", owner);
     publishSnapshot();
     noteTransferThrow();
@@ -1892,7 +1940,7 @@ void EeScheduler::queueInvocation(GuestInvocation invocation)
             SET_GPR_U32(&it->context, 29, invocationStackTop());
         }
         it->sequence = ++m_invocationSequence;
-        owner->invocations.push_back(std::move(*it));
+        pushInvocation(*owner, std::move(*it));
     }
     logHandoff("invoke-seq", owner);
     publishSnapshot();
@@ -2427,6 +2475,7 @@ void dumpBranchRing(const char *why);
 void EeScheduler::makeDormant(GuestThread &item)
 {
     { static int n = 0; if (item.id == 1 && n++ < 1) dumpBranchRing("main thread dormant"); }
+    discardHostStacks(item);
     removeReady(item);
     removeFromWaitObject(item);
     item.status = EeThreadStatus::Dormant;

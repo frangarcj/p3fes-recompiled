@@ -1,3 +1,4 @@
+#include "../Kernel/ee_fibers.h"
 #include "p3fes_native_ymisc.h"
 #include "p3fes_native_effects.h"
 #include "p3fes_native_fnprof.h"
@@ -504,6 +505,7 @@ namespace p3fes_native_ymisc
         {
             if (entry != 0x00429EF0u && entry != 0x00429FE0u)
                 g_cache.valid = false;
+            ee_fibers::Atomic atomicGuestCall;
             R5900Context helper = *env.ctx;
             helper.pc = entry;
             setRegS32(helper, 4, static_cast<int32_t>(a0));
