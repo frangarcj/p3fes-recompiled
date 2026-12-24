@@ -45,6 +45,9 @@ namespace ee_fibers
     // For native code that calls a guest function and relies on nothing else running until it is done: scheduler
     // visits asked for by checkpoints wait until the outermost scope ends. A guest that blocks in it still unwinds.
     extern int atomicDepth;
+    // Set by PS2Runtime::handleSyscall around SleepThread: a sleep that blocks then says so in sleepBlocked and returns,
+    // instead of throwing EeDispatcherTransfer only to be caught one frame up (~60 times a second in Persona 3 FES).
+    extern bool sleepReturns, sleepBlocked;
     // PS2X_EE_FIBER_DIAG: slow checkpoints, those with an event due, those that had to go on because of an Atomic.
     extern uint32_t checkpoints, checkpointsDue, checkpointsAtomic;
     struct Atomic

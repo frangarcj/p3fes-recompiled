@@ -1440,6 +1440,17 @@ void EeScheduler::sleepCurrent()
         setReturnS32(&self->activeContext(), KE_OK);
         return;
     }
+    if (ee_fibers::sleepReturns)
+    {
+        // blockCurrent without its throw.
+        self->wait = EeWaitState{EeWaitReason::Sleep, std::monostate{}};
+        self->status = self->suspendCount == 0 ? EeThreadStatus::Waiting : EeThreadStatus::WaitingSuspended;
+        logHandoff("block", self);
+        m_currentThreadId = 0;
+        publishSnapshot();
+        ee_fibers::sleepBlocked = true;
+        return;
+    }
     blockCurrent(EeWaitState{EeWaitReason::Sleep, std::monostate{}});
 }
 

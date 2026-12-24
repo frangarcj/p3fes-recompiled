@@ -2103,6 +2103,24 @@ bool PS2Memory::tryProcessScratchpadDma(uint32_t channelBase, uint32_t chcr)
     // Moves count quadwords between main RAM at madr and SPR at sadr.
     auto move = [&](uint32_t count) -> bool
     {
+        // One copy when neither side wraps or leaves RAM; otherwise a quadword at a time.
+        const uint32_t phys = madr & 0x0FFFFFF0u;
+        const uint32_t bytes = count * 16u; // count <= 0xFFFF
+        if (count != 0u && sadr + bytes <= 0x4000u && phys + bytes <= PS2_RAM_SIZE)
+        {
+            if (fromScratchpad)
+            {
+                std::memcpy(m_rdram + phys, m_scratchpad + sadr, bytes);
+                markModified(phys, bytes);
+            }
+            else
+            {
+                std::memcpy(m_scratchpad + sadr, m_rdram + phys, bytes);
+            }
+            madr += bytes;
+            sadr = (sadr + bytes) & 0x3FF0u;
+            return true;
+        }
         while (count != 0u)
         {
             uint8_t *ram = ramPtr(madr);

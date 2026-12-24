@@ -23,6 +23,7 @@
 #include "game_overrides/p3fes_frame_trace.h"
 #endif
 
+#include <utility>
 #include <unordered_set>
 #include <iostream>
 #include <stdexcept>
@@ -2428,11 +2429,17 @@ void PS2Runtime::handleSyscall(uint8_t *rdram, R5900Context *ctx, uint32_t encod
         bool transferred = false;
         try
         {
-            if (ps2_syscalls::dispatchNumericSyscall(syscallId, rdram, ctx, this))
+            constexpr uint32_t kSleepThread = 0x32u;
+            ee_fibers::sleepReturns = syscallId == kSleepThread;
+            const bool handled = ps2_syscalls::dispatchNumericSyscall(syscallId, rdram, ctx, this);
+            ee_fibers::sleepReturns = false;
+            transferred = std::exchange(ee_fibers::sleepBlocked, false);
+            if (handled && !transferred)
                 return;
         }
         catch (const EeDispatcherTransfer &)
         {
+            ee_fibers::sleepReturns = false;
             transferred = true;
         }
         if (transferred)

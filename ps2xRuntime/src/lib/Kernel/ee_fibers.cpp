@@ -100,6 +100,7 @@ namespace ee_fibers
 {
     int tailDepth = 0;
     int atomicDepth = 0;
+    bool sleepReturns = false, sleepBlocked = false;
     uint32_t checkpoints = 0, checkpointsDue = 0, checkpointsAtomic = 0;
 
     namespace
