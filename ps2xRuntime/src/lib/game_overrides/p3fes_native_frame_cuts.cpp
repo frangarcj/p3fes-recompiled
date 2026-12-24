@@ -3229,7 +3229,10 @@ namespace p3fes_native_frame_cuts
         {
             // All or nothing: without every invalidator the remembered count could go stale.
             bool installed = installMcInvalidators(runtime, std::make_index_sequence<kMcInvalidatorCount>{});
-            installed = installed && installOne(runtime, kMcFreeClustReturn, &mcReturnHook, g_mcReturnOriginal) &&
+#if !defined(PS2X_EE_STACK_CODE) // there the counting function always comes back to mcFreeClustSizeHook
+            installed = installed && installOne(runtime, kMcFreeClustReturn, &mcReturnHook, g_mcReturnOriginal);
+#endif
+            installed = installed &&
                         installOne(runtime, kMcFreeClustSize, &mcFreeClustSizeHook, g_mcFreeOriginal);
             std::fprintf(stderr, "[p3fes-native] memory-card free-space memo hook=%u\n", installed ? 1u : 0u);
             any |= installed;

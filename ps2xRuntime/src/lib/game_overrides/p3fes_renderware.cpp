@@ -7901,8 +7901,12 @@ namespace
                 g_originalSectorRender.store(sector, std::memory_order_release);
             const bool ptankHook = installNativeOnlyHook(runtime, kPtankAtomicRender, &p3fesPtankAtomicRender);
             // Resume entries of the same function (see p3fesPtankAtomicRender).
+#if defined(PS2X_EE_STACK_CODE)
+            const bool ptankResume = true; // its callbacks always come back to it
+#else
             const bool ptankResume = installNativeOnlyHook(runtime, kPtankAtomicRender + 0x4Cu, &p3fesPtankAtomicRender) &&
                                      installNativeOnlyHook(runtime, kPtankAtomicRender + 0x6Cu, &p3fesPtankAtomicRender);
+#endif
             if (ptankHook && !ptankResume)
                 std::fprintf(stderr, "[p3fes-native] PTank resume entries not installed\n");
             const bool im3dTransform = installNativeOnlyHook(runtime, kRwIm3DTransform, &p3fesRwIm3DTransform);
