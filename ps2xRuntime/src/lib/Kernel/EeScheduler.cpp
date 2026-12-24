@@ -1040,7 +1040,23 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
         const long n = v ? std::strtol(v, nullptr, 10) : 4;
         return static_cast<uint32_t>(n < 1 ? 1 : (n > 64 ? 64 : n));
     }();
-    cycles *= cycleScale;
+    // Not while a movie is decoded by the guest (the IPU was used in the last 30 vblanks): with the factor the modelled
+    // EE could not decode the busy parts of Persona 3 FES's opening in time, and its sound fell 6 s behind in 44 s.
+    // PS2X_EE_CYCLE_SCALE_MOVIE (default 1).
+    static const uint32_t movieScale = []
+    {
+        const char *v = std::getenv("PS2X_EE_CYCLE_SCALE_MOVIE");
+        const long n = v ? std::strtol(v, nullptr, 10) : 1;
+        return static_cast<uint32_t>(n < 1 ? 1 : (n > 64 ? 64 : n));
+    }();
+    static uint64_t ipuSeen = 0u;
+    static uint64_t movieUntilTick = 0u;
+    if (g_ps2xIpuActivity != ipuSeen)
+    {
+        ipuSeen = g_ps2xIpuActivity;
+        movieUntilTick = m_vsyncTick + 30u;
+    }
+    cycles *= m_vsyncTick < movieUntilTick ? std::min(movieScale, cycleScale) : cycleScale;
 #if defined(PS2X_P3FES_FRAME_TRACE)
     p3fes_frame_trace::noteCheckpoint(cycles);
 #endif
