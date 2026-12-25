@@ -5,7 +5,7 @@ name: Release PS Vita beta
 #
 # Secrets and variables (Settings -> Secrets and variables -> Actions) of the repository that publishes the releases;
 # the jobs are skipped where P3FES_INPUTS_REPO is not set, so other forks do not run them:
-#   secret   P3FES_INPUTS_TOKEN  fine-grained PAT, only the private inputs repository, permission "Contents: Read"
+#   secret   P3FES_INPUTS_DEPLOY_KEY  private half of a read-only deploy key of the private inputs repository
 #   variable P3FES_INPUTS_REPO   owner/name of the private repository holding SLUS_216.21 at its root
 #   secret   PS2CORE_DEPLOY_KEY  private half of a read-only deploy key of the ps2core repository
 #   variable PS2CORE_REPO        owner/name of the ps2core repository (optimiser of the game's code). Not set: the VPK
@@ -240,21 +240,21 @@ jobs:
       # The game executable: never echoed, never cached, never uploaded
       # ---------------------------------------------------------------------------------------------------------
       - name: Fetch SLUS_216.21 from the private inputs repository
-        env:
-          INPUTS_TOKEN: ${{ secrets.P3FES_INPUTS_TOKEN }}
-          INPUTS_REPO: ${{ vars.P3FES_INPUTS_REPO }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ vars.P3FES_INPUTS_REPO }}
+          ssh-key: ${{ secrets.P3FES_INPUTS_DEPLOY_KEY }}
+          path: .p3fes-inputs
+          persist-credentials: false
+
+      - name: Check SLUS_216.21
         run: |
-          set +x
-          [ -n "$INPUTS_TOKEN" ] || { echo "::error::secret P3FES_INPUTS_TOKEN is not set"; exit 1; }
+          set -euo pipefail
           dir="$RUNNER_TEMP/p3fes-inputs"
           mkdir -p "$dir"
           chmod 700 "$dir"
-          curl -fsSL --retry 3 -o "$dir/SLUS_216.21" \
-            -H "Authorization: Bearer $INPUTS_TOKEN" \
-            -H "Accept: application/vnd.github.raw+json" \
-            -H "X-GitHub-Api-Version: 2022-11-28" \
-            "https://api.github.com/repos/$INPUTS_REPO/contents/SLUS_216.21" \
-            || { echo "::error::could not fetch SLUS_216.21 from the inputs repository"; rm -rf "$dir"; exit 1; }
+          mv .p3fes-inputs/SLUS_216.21 "$dir/"
+          rm -rf .p3fes-inputs
           got=$(sha1sum "$dir/SLUS_216.21" | cut -d' ' -f1)
           if [ "$got" != 3929cd7c02be944f25ec6b924e5f1eab9bc5e9cb ]; then
             echo "::error::SLUS_216.21 has an unexpected SHA-1 ($got)"; rm -rf "$dir"; exit 1
@@ -302,7 +302,8 @@ jobs:
       - name: Remove the game executable and generated sources
         if: always()
         run: |
-          rm -rf "$RUNNER_TEMP/p3fes-inputs" "$RUNNER_TEMP/p3fes-work" "$GITHUB_WORKSPACE/.ps2core"
+          rm -rf "$RUNNER_TEMP/p3fes-inputs" "$RUNNER_TEMP/p3fes-work" "$GITHUB_WORKSPACE/.ps2core" \
+            "$GITHUB_WORKSPACE/.p3fes-inputs"
           find ps2xRuntime/src/runner -mindepth 1 -delete 2>/dev/null || true
           rm -f ps2xRuntime/include/ps2_recompiled_functions.h ps2xRuntime/include/ps2_recompiled_stubs.h
 

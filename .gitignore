@@ -36,5 +36,6 @@ p3fes/output/
 p3fes/output-stacks/
 p3fes/output-opt/
 .ps2core/
+.p3fes-inputs/
 __pycache__/
 /dist/
