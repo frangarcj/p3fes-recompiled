@@ -5,6 +5,29 @@ USA PS2 executable (SLUS-21621), so it contains no game data: you need your own 
 
 Build: `@COMMIT@`, Vita app version `@APP_VER@`, @DATE@.
 
+### New in this beta
+
+- **Voices**: battle voices and other streamed sounds that were silent in beta 2 now play.
+- **Speed**: the game code goes through a new optimiser and each game thread has its own stack. In an emulator the
+  main thread does 19 to 31 % less work, depending on the scene, and the app is less than half its former size.
+- **School**: the entrance and the main hall run faster.
+- **Movies**: when a movie has no converted version and the game decodes it itself, its sound no longer falls behind.
+
+**The optimised code has not been run on a real Vita yet**, only in the Vita3K emulator and on a computer. If this
+version crashes or runs worse for you, please report it and install beta 2 again: your saves and data stay in place.
+Make a copy of `ux0:data/p3fes/memcards/` before you update.
+
+A crash right after the first Persona awakening was reported in beta 2. It could not be reproduced, so it may still
+happen: if it does, please send `runtime.log`.
+
+### Gameplay controls
+
+Open **System → Config** and press **R** for the gameplay settings. Select **Confirm** to save changes.
+
+- **Dialogue history** is on by default. During a conversation, press **SELECT** to read recent lines over the dimmed scene. Use **Up/Down** to browse and press **SELECT** again to return to the conversation.
+- **Direct party control** lets you choose commands for each active companion starting with the next battle. Rush and forced actions still follow the game's AI.
+- **Scene fast forward** speeds up scripted scenes while you hold **Triangle**, with a VHS tracking effect. Release it to resume normal speed. The game waits for your dialogue choices.
+
 ### Requirements
 
 - A PS Vita or PS TV with HENkaku/Ensō and taiHEN installed (the app imports taiHEN).

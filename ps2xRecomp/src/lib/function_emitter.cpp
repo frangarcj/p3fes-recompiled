@@ -38,7 +38,7 @@ namespace ps2recomp
     std::string FunctionEmitter::emit(
         const Function &function,
         const std::vector<Instruction> &instructions,
-        bool useHeaders)
+        bool useHeaders, const std::string &suffix)
     {
         CodeGenerator &cg = m_codeGenerator;
         std::stringstream ss;
@@ -87,7 +87,7 @@ namespace ps2recomp
             sanitizedName = nameBuilder.str();
         }
 
-        ss << "void " << sanitizedName << "(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtime) {\n";
+        ss << (suffix.empty() ? "void " : "static void ") << sanitizedName << suffix << "(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtime) {\n";
         ss << "#ifdef PS2_FUNCTION_LOG_TRACKER\n";
         ss << "    PS_LOG_ENTRY(\"" << sanitizedName << "\");\n";
         ss << "#endif\n";
@@ -106,8 +106,15 @@ namespace ps2recomp
             ss << "        default: break;\n";
             ss << "    }\n\n";
         }
-        ss << "    ctx->pc = 0x" << std::hex << function.start << "u;\n"
-           << std::dec;
+        if (eeStackCode())
+        {
+            ss << "    PS2_EE_ENTER();\n";
+        }
+        else
+        {
+            ss << "    ctx->pc = 0x" << std::hex << function.start << "u;\n"
+               << std::dec;
+        }
         ss << "\n";
 
         bool lastInstructionWasControlFlow = false;
@@ -227,6 +234,10 @@ namespace ps2recomp
                     ss << "\n";
 
                     updateConstantRegisters(inst, constantRegisters);
+                    if (inst.opcode == OPCODE_SPECIAL && inst.function == SPECIAL_SYSCALL)
+                    {
+                        constantRegisters.clear();
+                    }
                 }
             }
             catch (const std::exception &e)
@@ -245,8 +256,16 @@ namespace ps2recomp
         // Fallthrough with no terminating branch: publish the next PC so the EE dispatcher does not re-enter this function.
         if (!instructions.empty() && !lastInstructionWasControlFlow)
         {
-            ss << "    ctx->pc = 0x" << std::hex << function.end << "u;\n"
-               << std::dec;
+            if (eeStackCode())
+            {
+                ss << "    runtime->eeGuestJump(rdram, ctx, 0x" << std::hex << function.end << "u); return;\n"
+                   << std::dec;
+            }
+            else
+            {
+                ss << "    ctx->pc = 0x" << std::hex << function.end << "u;\n"
+                   << std::dec;
+            }
         }
 
         ss << "}\n";

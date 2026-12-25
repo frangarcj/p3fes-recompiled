@@ -1,3 +1,4 @@
+#include "../Kernel/ee_fibers.h"
 #include "p3fes_native_effects.h"
 
 #include "ps2_runtime.h"
@@ -297,6 +298,7 @@ namespace p3fes_native_effects
 
         float callGuestFloat(Env &env, uint32_t entry, float f12)
         {
+            ee_fibers::Atomic atomicGuestCall;
             R5900Context h = *env.ctx;
             h.pc = entry;
             h.f[12] = f12;
@@ -2976,6 +2978,8 @@ namespace p3fes_native_effects
         GuestFunction g_origFrame = nullptr;
         bool g_enFrame = true;
 
+        uint64_t g_frameOverlap[6][6] = {};
+        bool g_frameAlias = true; // P3FES_EFFECTS_FRAME_ALIAS=0 restores the strict disjointness check
         bool frameArgs(const Env &env, uint32_t F, uint32_t M, uint64_t op)
         {
             const Mem &m = env.m;
@@ -2993,7 +2997,19 @@ namespace p3fes_native_effects
             for (int i = 0; i < 6; ++i)
                 for (int j = i + 1; j < 6; ++j)
                     if (overlap(r[i].a, r[i].n, r[j].a, r[j].n))
+                    {
+                        // frameRun mirrors the original's loads and stores in order, so the list head, its node and the
+                        // root header (regions 3, 4, 5) may alias each other: an empty list is its own head (node == head),
+                        // and a root that is already the list head overlaps its node. 24k of 34k calls in the school's
+                        // entranceway hit this. The copy (0, 1) and the root pointer (2) must stay disjoint.
+                        if (g_frameAlias && i >= 3)
+                        {
+                            ++g_frameOverlap[i][j];
+                            continue;
+                        }
+                        ++g_frameOverlap[i][j];
                         return false;
+                    }
             // the root may be the frame itself: its header (+0..+0xF) is outside the copy and the root pointer
             return true;
         }
@@ -3033,6 +3049,10 @@ namespace p3fes_native_effects
             Env env{rdram, runtime, ctx, Mem{rdram, nullptr}};
             env.gp = getRegU32(ctx, 28);
             env.sp = getRegU32(ctx, 29);
+            {
+                const uint64_t frameOp = GPR_U64(ctx, 6);
+                ++g_stFrame.ops[frameOp <= 2u ? frameOp : 3u];
+            }
             if (!frameArgs(env, F, M, GPR_U64(ctx, 6)))
             {
                 ++g_stFrame.fallback;
@@ -3229,6 +3249,15 @@ namespace p3fes_native_effects
                                  (unsigned long long)sm.st->regBad, (unsigned long long)sm.st->unwound, (unsigned long long)sm.st->ops[0],
                                  (unsigned long long)sm.st->ops[1], (unsigned long long)sm.st->ops[2], (unsigned long long)sm.st->fuzzRuns, (unsigned long long)sm.st->fuzzBad);
         }
+        if (g_stFrame.fallback)
+        {
+            std::fprintf(stderr, "[p3fes-effects] frameTransform overlap pairs:");
+            for (int i = 0; i < 6; ++i)
+                for (int j = i + 1; j < 6; ++j)
+                    if (g_frameOverlap[i][j])
+                        std::fprintf(stderr, " %d/%d=%llu", i, j, (unsigned long long)g_frameOverlap[i][j]);
+            std::fprintf(stderr, "\n");
+        }
         std::fprintf(stderr, "[p3fes-effects] attrs hit=%llu miss=%llu nocache=%llu curveEntryMiss=%llu basisMiss=%llu avg s7=%.1f avg N=%.1f\n",
                      (unsigned long long)g_c.attrHit, (unsigned long long)g_c.attrMiss, (unsigned long long)g_c.attrNoCache,
                      (unsigned long long)g_c.curveEntryMiss, (unsigned long long)g_c.basisMiss,
@@ -3346,6 +3375,8 @@ namespace p3fes_native_effects
             std::fprintf(stderr, "[p3fes-effects] stamp cost %llu instr; micro: sinf %u instr/call, ps2 add+mul pair %u instr\n", (unsigned long long)g_stampCost, delta(t0, t1) / 1000u, delta(t1, t2) / 1000u);
         }
         g_trace = std::getenv("P3FES_EFFECTS_TRACE") != nullptr;
+        if (const char *e = std::getenv("P3FES_EFFECTS_FRAME_ALIAS"); e && *e == '0')
+            g_frameAlias = false;
         if (const char *e = std::getenv("P3FES_EFFECTS_CACHE"); e && *e == '0')
             g_curveCache = false;
         if (const char *e = std::getenv("P3FES_EFFECTS_ALTERNATE"); e && *e)

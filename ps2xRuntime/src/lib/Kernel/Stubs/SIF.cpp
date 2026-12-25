@@ -1,4 +1,9 @@
 #include <map>
+#include <memory>
+#include <chrono>
+#if defined(PLATFORM_VITA)
+#include <psp2/kernel/processmgr.h>
+#endif
 #include "Common.h"
 #include "SIF.h"
 #include "../Syscalls/RPC.h"
@@ -164,6 +169,39 @@ namespace ps2_stubs
             return false;
         }
 
+        // PS2X_SIF_PROF=1: wall time of the phases of sceSifSetDma, printed every 1000 calls (us per call).
+        uint64_t sifProfNowUs()
+        {
+#if defined(PLATFORM_VITA)
+            return sceKernelGetProcessTimeWide();
+#else
+            return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                             std::chrono::steady_clock::now().time_since_epoch())
+                                             .count());
+#endif
+        }
+
+        // Host pointer of an EE range that lies in plain RAM below 32 MB (reached directly, through the uncached
+        // mirror or through KSEG0/1), or nullptr. Every byte of such a range is copyable and maps to rdram + phys, so
+        // the per-byte walks below reduce to one memcpy. The IOP's 2 KB DTX blocks went through those walks three
+        // times each (~100 M instructions a second while a stream played); PS2X_SIF_BYTEWISE=1 restores the walks.
+        const uint8_t *contiguousEeRange(const uint8_t *rdram, uint32_t address, uint32_t sizeBytes)
+        {
+            static const bool bytewise = std::getenv("PS2X_SIF_BYTEWISE") != nullptr;
+            if (bytewise || !rdram)
+                return nullptr;
+            uint32_t phys;
+            if (address < PS2_EE_UNCACHED_RAM_MIRROR_BASE)
+                phys = address;
+            else if (Ps2IsUncachedRamMirrorAddress(address) || Ps2IsKseg01Address(address))
+                phys = address & 0x1FFFFFFFu;
+            else
+                return nullptr;
+            if (phys >= PS2_RAM_SIZE || sizeBytes > PS2_RAM_SIZE - phys)
+                return nullptr; // mirrors beyond 32 MB and anything else: the walk decides
+            return rdram + phys;
+        }
+
         bool canAccessEeRange(const uint8_t *rdram, uint32_t address, uint32_t sizeBytes)
         {
             if (!rdram)
@@ -174,6 +212,8 @@ namespace ps2_stubs
             {
                 return true;
             }
+            if (contiguousEeRange(rdram, address, sizeBytes) != nullptr)
+                return true;
             if (sizeBytes - 1u > std::numeric_limits<uint32_t>::max() - address)
             {
                 return false;
@@ -193,6 +233,14 @@ namespace ps2_stubs
         {
             if ((!destination && sizeBytes != 0u) || !canAccessEeRange(rdram, address, sizeBytes))
                 return false;
+            if (sizeBytes != 0u)
+            {
+                if (const uint8_t *direct = contiguousEeRange(rdram, address, sizeBytes))
+                {
+                    std::memcpy(destination, direct, sizeBytes);
+                    return true;
+                }
+            }
             auto *bytes = static_cast<uint8_t *>(destination);
             for (uint32_t i = 0u; i < sizeBytes; ++i)
             {
@@ -209,6 +257,14 @@ namespace ps2_stubs
             if ((!source && sizeBytes != 0u) || !canAccessEeRange(rdram, address, sizeBytes))
                 return false;
             ps2TraceGuestRangeWrite(rdram, address, sizeBytes, "SIF IOP-to-EE DMA", nullptr);
+            if (sizeBytes != 0u)
+            {
+                if (const uint8_t *direct = contiguousEeRange(rdram, address, sizeBytes))
+                {
+                    std::memcpy(const_cast<uint8_t *>(direct), source, sizeBytes);
+                    return true;
+                }
+            }
             const auto *bytes = static_cast<const uint8_t *>(source);
             for (uint32_t i = 0u; i < sizeBytes; ++i)
             {
@@ -725,6 +781,18 @@ namespace ps2_stubs
             }
         }
 
+        static const bool sifProf = std::getenv("PS2X_SIF_PROF") != nullptr;
+        static uint64_t profCalls = 0u, profBytes = 0u, profPhase[6] = {}; // check, before, read, write, after, irq
+        const uint64_t profStart = sifProf ? sifProfNowUs() : 0u;
+        uint64_t profMark = profStart;
+        const auto profLap = [&](int phase)
+        {
+            if (!sifProf)
+                return;
+            const uint64_t now = sifProfNowUs();
+            profPhase[phase] += now - profMark;
+            profMark = now;
+        };
         std::array<Ps2SifDmaTransfer, 32u> pending{};
         uint32_t pendingCount = 0u;
         bool ok = true;
@@ -760,12 +828,19 @@ namespace ps2_stubs
             pending[pendingCount++] = xfer;
         }
 
+        profLap(0);
         if (ok)
         {
             for (uint32_t i = 0; i < pendingCount; ++i)
             {
                 const Ps2SifDmaTransfer &xfer = pending[i];
-                if (runtime)
+                profBytes += static_cast<uint32_t>(xfer.size);
+                // Nothing in the IOP subsystem acts on BeforeCopy (the services and the emulator return at once for it)
+                // and the copy below syncs the IOP to the EE's time itself, so the notification only cost an extra
+                // lock, catch-up and call scope per transfer (a DTX stream sends ~600 a second).
+                // PS2X_SIF_BEFORE=1 sends it again.
+                static const bool sendBefore = std::getenv("PS2X_SIF_BEFORE") != nullptr;
+                if (runtime && sendBefore)
                 {
                     PS2IopTransport::notifyTransfer(runtime, rdram, {
                                                                         ps2x::iop::SifTransferKind::SetDma,
@@ -775,23 +850,25 @@ namespace ps2_stubs
                                                                         static_cast<uint32_t>(xfer.size),
                                                                     });
                 }
+                profLap(1);
                 const uint32_t sizeBytes = static_cast<uint32_t>(xfer.size);
-                std::vector<uint8_t> payload(sizeBytes);
-                if (!readEeRange(rdram, xfer.src, payload.data(), sizeBytes) || !runtime->writeIopMemory(xfer.dest, payload.data(), payload.size()))
+                std::unique_ptr<uint8_t[]> payload;
+                if (PS2IopTransport::sifCopyNeeded(runtime, xfer.dest, sizeBytes))
+                {
+                    payload.reset(new uint8_t[sizeBytes]); // filled by readEeRange, no zeroing
+                    if (!readEeRange(rdram, xfer.src, payload.get(), sizeBytes))
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+                profLap(2);
+                if (!PS2IopTransport::setDmaCopy(runtime, rdram, xfer.src, xfer.dest, payload.get(), sizeBytes))
                 {
                     ok = false;
                     break;
                 }
-                if (runtime)
-                {
-                    PS2IopTransport::notifyTransfer(runtime, rdram, {
-                                                                        ps2x::iop::SifTransferKind::SetDma,
-                                                                        ps2x::iop::SifTransferPhase::AfterCopy,
-                                                                        xfer.src,
-                                                                        xfer.dest,
-                                                                        static_cast<uint32_t>(xfer.size),
-                                                                    });
-                }
+                profLap(3);
             }
         }
 
@@ -811,7 +888,20 @@ namespace ps2_stubs
             return;
         }
 
+        profLap(4);
         ps2_syscalls::dispatchDmacHandlersForCause(rdram, runtime, 5u);
+        profLap(5);
+        if (sifProf && ++profCalls % 1000u == 0u)
+        {
+            std::fprintf(stderr, "[sifprof] %u calls, avg %u bytes; us per call: check %.2f before %.2f read %.2f write %.2f after %.2f irq %.2f total %.2f\n",
+                         static_cast<unsigned>(profCalls), static_cast<unsigned>(profBytes / 1000u), profPhase[0] / 1000.0,
+                         profPhase[1] / 1000.0, profPhase[2] / 1000.0, profPhase[3] / 1000.0, profPhase[4] / 1000.0,
+                         profPhase[5] / 1000.0,
+                         (profPhase[0] + profPhase[1] + profPhase[2] + profPhase[3] + profPhase[4] + profPhase[5]) / 1000.0);
+            profBytes = 0u;
+            for (uint64_t &v : profPhase)
+                v = 0u;
+        }
 
         setReturnS32(ctx, static_cast<int32_t>(allocateSifDmaTransferId()));
     }

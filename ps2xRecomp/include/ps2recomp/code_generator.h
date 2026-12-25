@@ -40,7 +40,7 @@ namespace ps2recomp
 
         using AnalysisResult = ControlFlowAnalysisResult;
 
-        std::string generateFunction(const Function &function, const std::vector<Instruction> &instructions, const bool &useHeaders);
+        std::string generateFunction(const Function &function, const std::vector<Instruction> &instructions, const bool &useHeaders, const std::string &suffix = {});
         std::string generateFunctionRegistration(const std::vector<Function> &functions, const std::map<uint32_t, std::string> &stubs);
         std::string handleBranchDelaySlots(const Instruction &branchInst, const Instruction &delaySlot,
                                            const Function &function, const AnalysisResult &analysisResult);
@@ -53,6 +53,9 @@ namespace ps2recomp
         void setRelocationCallNames(const std::unordered_map<uint32_t, std::string> &callNames);
         void setConfiguredJumpTables(const std::vector<JumpTable> &jumpTables);
         void setResumeEntryTargets(const std::unordered_map<uint32_t, std::vector<uint32_t>> &resumeTargetsByOwner);
+        // First address of the generated function table (FunctionTableEmitter checks it).
+        void setFunctionTableBase(uint32_t address) { m_functionTableBase = address; }
+        uint32_t functionTableBase() const { return m_functionTableBase; }
         void setEmitInstructionComments(bool emitInstructionComments);
         void setReporter(RecompilerReporter *reporter);
 
@@ -68,6 +71,7 @@ namespace ps2recomp
         std::unordered_map<uint32_t, std::vector<uint32_t>> m_resumeEntryTargetsByOwner;
         const std::vector<Section>& m_sections;
         BootstrapInfo m_bootstrapInfo;
+        uint32_t m_functionTableBase = 0u;
         bool m_emitInstructionComments = true;
         RecompilerReporter *m_reporter = nullptr;
         std::string m_currentFunctionName;

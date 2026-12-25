@@ -57,9 +57,36 @@ env:
   DEPS_REV: r1
 
 jobs:
+  # A release published by hand (its VPK was built elsewhere) creates its tag, which starts this workflow: without this
+  # check the run would replace that VPK with its own. "Run workflow" still replaces the files of an existing release.
+  guard:
+    name: Already published?
+    if: vars.P3FES_INPUTS_REPO != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      build: ${{ steps.check.outputs.build }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          build=true
+          if [ "$GITHUB_EVENT_NAME" = push ] &&
+             gh release view "$TAG" --json assets --jq '.assets[].name' 2>/dev/null | grep -q '\.vpk$'; then
+            echo "$TAG already has a VPK: nothing to build"
+            build=false
+          fi
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+
   build:
     name: Build VPK
-    if: vars.P3FES_INPUTS_REPO != ''
+    needs: guard
+    if: vars.P3FES_INPUTS_REPO != '' && needs.guard.outputs.build == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     permissions:

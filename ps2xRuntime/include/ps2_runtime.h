@@ -24,6 +24,7 @@
 #include <unordered_set>
 
 #include "ps2_log.h"
+#include "runtime/ee_transfer.h"
 #include "runtime/ps2_address.h"
 #include "runtime/gs/ps2_gif_arbiter.h"
 #include "runtime/ps2_memory.h"
@@ -435,6 +436,24 @@ public:
         return false;
     }
     bool eeCheckpointSlow(uint32_t cycles) noexcept;
+
+    // For code generated with PS2RECOMP_EE_STACKS=1 (built with PS2X_EE_STACK_CODE): it runs on a host stack of its own,
+    // never looks at the pc after a call and cannot be re-entered half way. Whatever has to end the guest's host frames
+    // (its thread was terminated, the runtime is stopping) throws EeDispatcherTransfer.
+    inline void eeChargeCall() noexcept { m_eeBudget -= 8; }
+    inline void eeCheckpoint()
+    {
+        if (__builtin_expect(m_eeBudget > 32, 1))
+            m_eeBudget -= 32;
+        else
+            eeCheckpointStack(32u);
+    }
+    void eeCheckpointStack(uint32_t cycles);
+    void eeGuestCall(uint8_t *rdram, R5900Context *ctx, uint32_t targetPc, uint32_t returnPc);
+    // A jump to another function: runs it to its end, so the caller returns right after.
+    void eeGuestJump(uint8_t *rdram, R5900Context *ctx, uint32_t targetPc);
+    // A runtime handler left through EeDispatcherTransfer: waits here until the guest may go on at resumePc.
+    void eeWaitTransferred(R5900Context *ctx, uint32_t resumePc);
     [[noreturn]] void eeWaitVSyncTicks(uint32_t ticks, uint32_t resumePc);
 
     struct EeExitHandlerRegistration
@@ -610,5 +629,24 @@ void ps2SetRecompiledFunctionTable(const PS2RecompiledFunctionTable &table);
 // Entry point of the runtime when it is a shared library: the game executable's main() registers the table and calls
 // this. abiHash identifies the runtime headers the executable was compiled against (see ps2x_abi.h).
 int ps2xRuntimeMain(int argc, char *argv[], const char *abiHash);
+
+// Code generated with PS2RECOMP_EE_STACKS=1: wrapper of a guest function that the runtime implements. ctx->pc is already
+// the return address. A handler that has to wait throws; the wait happens here, with the guest's host frames in place
+// (and outside the catch block: the list of caught exceptions belongs to the host thread, not to a guest's stack).
+#define PS2_HLE_CALL(...)                                         \
+    const uint32_t ps2_return_pc = ctx->pc;                       \
+    bool ps2_transferred = false;                                 \
+    try                                                           \
+    {                                                             \
+        __VA_ARGS__;                                              \
+    }                                                             \
+    catch (const EeDispatcherTransfer &)                          \
+    {                                                             \
+        ps2_transferred = true;                                   \
+    }                                                             \
+    if (ps2_transferred)                                          \
+        runtime->eeWaitTransferred(ctx, ps2_return_pc);           \
+    if (__builtin_expect(ctx->pc != ps2_return_pc, 0))            \
+        throw EeDispatcherTransfer{}
 
 #endif // PS2_RUNTIME_H

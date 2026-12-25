@@ -166,6 +166,11 @@ orig_sha=$(shasum "$copy" | cut -d' ' -f1)
 at=$(python3 -c "print(int($from+$OFFSET))")
 echo "[$name] card=$card script_extra='$extra' frames=$frames sample_at=${at}s (frame $from) run=${secs}s"
 rm -rf "$out/$name" "$out/$name.log" "$out/$name.sample"
+if [ "$COUNTERS" = 1 ]; then # measure.py: exact counters, no guest sampler, no report, ends right after the window
+    SAMPLE_AT=$at sh "$here/mac_run.sh" "$out" "$name" "$((at + ${SAMPLE_SECONDS:-10} + 1))" \
+        PS2X_PAD_SCRIPT="$script" PS2X_MEMCARD1="$copy" P3FES_FRAME_DIAG="$frames" $envx "$@" > "$out/$name.out" 2>&1
+    exit 0
+fi
 SAMPLE_AT=$at SAMPLE_SECONDS=${SAMPLE_SECONDS:-20} sh "$here/mac_run.sh" "$out" "$name" "$secs" \
     PS2X_PAD_SCRIPT="$script" PS2X_MEMCARD1="$copy" P3FES_FRAME_DIAG="$frames" PS2X_EE_SAMPLE=1 $envx "$@" 2>&1 | grep -v Terminated
 

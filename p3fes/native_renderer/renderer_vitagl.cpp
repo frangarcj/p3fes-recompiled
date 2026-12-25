@@ -99,6 +99,21 @@ bool gpuSkinDbgRigidOnly()
     return enabled;
 }
 
+// True when a vitaGL allocation since the last call ran out of GPU memory (glBufferData leaves the buffer without
+// storage and only sets GL_OUT_OF_MEMORY). Drains the error queue.
+bool glAllocationFailed()
+{
+    bool outOfMemory = false;
+    for (int i = 0; i < 8; ++i)
+    {
+        const GLenum error = glGetError();
+        if (error == GL_NO_ERROR)
+            break;
+        outOfMemory = outOfMemory || error == GL_OUT_OF_MEMORY;
+    }
+    return outOfMemory;
+}
+
 bool meshVerifyEnabled()
 {
     static const bool enabled = [] {
@@ -1213,6 +1228,24 @@ public:
             glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizei>(indices.size() * sizeof(std::uint16_t)),
                          indices.data(), GL_STATIC_DRAW);
             part.indexCount = static_cast<GLsizei>(indices.size());
+            if (glAllocationFailed())
+            {
+                // vitaGL ran out of GPU memory: the buffers have no storage, a draw would read nothing
+                error = "vitaGL out of memory for mesh buffers";
+                if (part.vertexBuffer)
+                    glDeleteBuffers(1, &part.vertexBuffer);
+                if (part.indexBuffer)
+                    glDeleteBuffers(1, &part.indexBuffer);
+                for (GpuSkinPart &skinPart : part.gpuSkinParts)
+                {
+                    if (skinPart.vertexBuffer) glDeleteBuffers(1, &skinPart.vertexBuffer);
+                    if (skinPart.indexBuffer) glDeleteBuffers(1, &skinPart.indexBuffer);
+                }
+                glBindBuffer(GL_ARRAY_BUFFER, 0);
+                glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+                deleteParts(parts);
+                return false;
+            }
             if ((meshMergeEnabled() || std::getenv("P3FES_AB_FRAME")) && !part.skinned && part.sourceVertices.size() <= meshMergeMaxVerts())
             {
                 part.cpuIndices = indices;
@@ -1471,7 +1504,13 @@ public:
             apply3D();
         auto found = m_meshes.find(id);
         if (found == m_meshes.end())
+        {
+            // the host thread uploaded it (or thinks it did) but the backend has no parts for it: the draw is lost
+            if (++m_drawSkipsUnknownMesh <= 16u || (m_drawSkipsUnknownMesh & 1023u) == 0u)
+                std::fprintf(stderr, "[native-skip] backend drawMesh: mesh %llX has no uploaded parts (total %u)\n",
+                             static_cast<unsigned long long>(id), static_cast<unsigned>(m_drawSkipsUnknownMesh));
             return;
+        }
         if (m_gl.on && !m_gl.inRun)
         {
             m_gl.baseline();
@@ -1541,8 +1580,22 @@ public:
                         glBufferData(GL_ARRAY_BUFFER,
                                      static_cast<GLsizei>(part.gpuVertices.size() * sizeof(GpuVertex)),
                                      part.gpuVertices.data(), GL_STATIC_DRAW);
-                        part.instances.push_back(std::move(fresh));
-                        hit = &part.instances.back();
+                        if (!fresh.vertexBuffer || glAllocationFailed())
+                        {
+                            // no room for another copy: bake in place like past the instance limit
+                            if (fresh.vertexBuffer)
+                                glDeleteBuffers(1, &fresh.vertexBuffer);
+                            m_gl.arrayBuf = 0u;
+                            if (++m_instanceAllocFailures <= 16u || (m_instanceAllocFailures & 255u) == 0u)
+                                std::fprintf(stderr, "[native-skip] instance vertex buffer allocation failed (%u so far, %u copies of this part)\n",
+                                             static_cast<unsigned>(m_instanceAllocFailures), static_cast<unsigned>(part.instances.size()));
+                            hit = oldest;
+                        }
+                        else
+                        {
+                            part.instances.push_back(std::move(fresh));
+                            hit = &part.instances.back();
+                        }
                     }
                     else
                         hit = oldest; // may be null: every slot was used this frame, re-bake in place
@@ -2076,6 +2129,22 @@ public:
                 std::fprintf(stderr, "[native-mesh-merge] parts drawn alone: skinned=%u big/no-list=%u matrix=%u dual=%u env=%u twice=%u lights=%u\n",
                              a.mergeRefused[0], a.mergeRefused[1], a.mergeRefused[2], a.mergeRefused[3], a.mergeRefused[4],
                              a.mergeRefused[5], a.mergeRefused[6]);
+            {
+                // what stays uploaded for the whole session (persistent meshes are never removed): a long session
+                // adds every mesh it ever drew, so this grows with the places visited
+                std::size_t parts = 0, instances = 0, vertices = 0;
+                for (const auto &entry : m_meshes)
+                    for (const DrawPart &part : entry.second)
+                    {
+                        ++parts;
+                        instances += part.instances.size();
+                        vertices += part.sourceVertices.size() * (1u + part.instances.size());
+                    }
+                std::fprintf(stderr, "[native-meshes] uploaded=%u parts=%u instance-buffers=%u vbo-vertices=%u (~%u KB) alloc-failures: instance=%u unknown-mesh-draws=%u\n",
+                             static_cast<unsigned>(m_meshes.size()), static_cast<unsigned>(parts), static_cast<unsigned>(instances),
+                             static_cast<unsigned>(vertices), static_cast<unsigned>(vertices * sizeof(GpuVertex) / 1024u),
+                             static_cast<unsigned>(m_instanceAllocFailures), static_cast<unsigned>(m_drawSkipsUnknownMesh));
+            }
             m_meshTiming = {};
             m_meshTimingTarget = {};
         }
@@ -2098,10 +2167,15 @@ public:
         return std::string(meshLine) + line + breakLine;
     }
 
-    void endFrame() override
+    void endFrame(void (*overlay)() = nullptr) override
     {
         flushScreenBatch();
         glDisable(GL_DEPTH_TEST);
+        if (overlay)
+        {
+            ps2xVitaPrepareHostDrawing();
+            overlay();
+        }
         EndDrawing();
         m_in3D = false;
         if (m_gpuSkinEnabled && resourceDiagEnabled() && ++m_gpuSkinReportFrames % 120u == 0u)
@@ -3061,6 +3135,8 @@ private:
     bool m_in3D = false;
     bool m_gpuSkinEnabled = false;
     std::uint32_t m_instanceFrame = 0; // counts beginFrame calls, for DrawPart::Instance::usedFrame
+    std::uint32_t m_drawSkipsUnknownMesh = 0;
+    std::uint32_t m_instanceAllocFailures = 0;
     SkinProgram m_skinProgram{};
     std::uint64_t m_gpuSkinReportFrames = 0;
     // Time inside drawScreenPrimitive by phase (P3FES_RESOURCE_DIAG), microseconds since the last report.
@@ -4030,18 +4106,18 @@ public:
     }
     std::string drainDiagReport() override { return m_in->drainDiagReport(); }
 
-    void endFrame() override
+    void endFrame(void (*overlay)() = nullptr) override
     {
         if (!m_recording)
         {
-            m_in->endFrame();
+            m_in->endFrame(overlay);
             return;
         }
         m_recording = false;
         const VitaGlRenderer::Modes live = m_in->modes();
         Image a;
         m_in->readFramebuffer(a.rgba, a.w, a.h);
-        m_in->endFrame();
+        m_in->endFrame(overlay);
         ++m_done; // numbers the screenshots of this comparison
         --m_done;
         if (m_poisoned || m_ops.empty())

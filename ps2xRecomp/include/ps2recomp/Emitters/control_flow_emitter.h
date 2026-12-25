@@ -64,6 +64,7 @@ namespace ps2recomp
         void emitStaticJump(StaticBranchKind kind);
         void emitRegisterJump(RegisterBranchKind kind);
         void emitConditionalBranch();
+        void emitBranchOut(uint32_t target, std::string_view indent);
         void emitFallbackInstruction();
 
         bool emitDirectFunctionJumpIfAvailable(uint32_t target, StaticBranchKind kind, std::string_view indent);

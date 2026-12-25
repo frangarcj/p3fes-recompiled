@@ -1,7 +1,9 @@
+#include "../game_overrides/p3fes_scene_forward.h"
 #include <utility>
 #include <string>
 #include "runtime/ee_scheduler.h"
 #include "ee_clock_duration.h"
+#include "ee_fibers.h"
 
 #include "ps2_log.h"
 #include "runtime/ps2_perf.h"
@@ -446,6 +448,14 @@ namespace
     // 29.97 and the audio fell 0.1% behind (from god-of-war-recomp, vblank-ntsc).
     constexpr auto kVBlankPeriod = std::chrono::nanoseconds(16683350);
     constexpr auto kVBlankDuration = std::chrono::microseconds(500);
+
+    // The guest still receives every field and timer in order. Only wall-clock
+    // deadlines change, so camera tracks, actor updates and script waits agree.
+    template<class Duration>
+    Duration sceneDuration(Duration duration, bool forwarding)
+    {
+        return forwarding ? duration / static_cast<int>(p3fes_scene_forward::speed) : duration;
+    }
     constexpr uint64_t kAlarmTickMicroseconds = 64u;
     constexpr uint32_t kDebugPublishDispatchInterval = 4096u;
 
@@ -508,6 +518,33 @@ namespace
     }
 }
 
+namespace
+{
+    // Host stacks (ee_fibers.h) are known by the address of their context, so an invocation must not move while it is
+    // on the list.
+    void pushInvocation(GuestThread &owner, GuestInvocation invocation)
+    {
+        if (ee_fibers::enabled())
+        {
+            constexpr size_t kMaxDepth = 16u;
+            if (owner.invocations.empty())
+                owner.invocations.reserve(kMaxDepth);
+            else if (owner.invocations.size() == owner.invocations.capacity())
+                throw std::runtime_error("EE invocations nested too deep");
+        }
+        owner.invocations.push_back(std::move(invocation));
+    }
+
+    void discardHostStacks(GuestThread &item)
+    {
+        if (!ee_fibers::enabled())
+            return;
+        for (auto it = item.invocations.rbegin(); it != item.invocations.rend(); ++it)
+            ee_fibers::discard(&it->context);
+        ee_fibers::discard(&item.context);
+    }
+}
+
 EeScheduler::EeScheduler(PS2Runtime &runtime)
     : m_runtime(runtime)
 {
@@ -521,8 +558,14 @@ EeScheduler::~EeScheduler()
 void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
 {
     m_executorThread = std::this_thread::get_id();
+    m_sceneForward = false;
+    p3fes_scene_forward::active.store(false, std::memory_order_relaxed);
     m_rdram = rdram;
     m_readyQueues = {};
+    for (auto &[id, item] : m_threads)
+    {
+        discardHostStacks(item);
+    }
     m_threads.clear();
     m_semaphores.clear();
     m_eventFlags.clear();
@@ -666,7 +709,7 @@ void EeScheduler::run()
                 {
                     SET_GPR_U32(&invocation.context, 29, invocationStackTop());
                 }
-                owner->invocations.push_back(std::move(invocation));
+                pushInvocation(*owner, std::move(invocation));
             }
         }
 
@@ -720,7 +763,10 @@ void EeScheduler::run()
 
         publishDebugContext(context);
 
-        if (context.pc == 0u)
+        // In the middle of a host call: its pc only says where it was last written.
+        const bool parked = ee_fibers::enabled() && ee_fibers::parked(&context);
+
+        if (!parked && context.pc == 0u)
         {
             if (!running->invocations.empty())
             {
@@ -763,11 +809,11 @@ void EeScheduler::run()
             {
                 SET_GPR_U32(&invocation.context, 29, invocationStackTop());
             }
-            running->invocations.push_back(std::move(invocation));
+            pushInvocation(*running, std::move(invocation));
             continue;
         }
 
-        if (!m_runtime.hasFunction(context.pc))
+        if (!parked && !m_runtime.hasFunction(context.pc))
         {
             if (!running->invocations.empty())
             {
@@ -786,7 +832,7 @@ void EeScheduler::run()
             }
             continue;
         }
-        PS2Runtime::RecompiledFunction function = m_runtime.lookupFunction(context.pc);
+        PS2Runtime::RecompiledFunction function = parked ? nullptr : m_runtime.lookupFunction(context.pc);
 
         if (checkpointDue(kGuestDispatchCycles))
         {
@@ -842,12 +888,31 @@ void EeScheduler::run()
                     }
                 }
             }
-            ps2_perf::guestEntry(context.pc);
+            if (!parked)
+                ps2_perf::guestEntry(context.pc);
             // The EE sampler's "current function" word is not unwound when a
             // thread leaves through a scheduler transfer; every dispatch
             // starts from the function that is actually (re)entered.
             g_ps2EeSampleCurrent.store(context.pc, std::memory_order_relaxed);
             loadSharedVu0Random(context);
+            bool contextAlive = true;
+            if (ee_fibers::enabled())
+            {
+                const int id = running->id;
+                const size_t depth = running->invocations.size();
+                if (ee_fibers::kStackCode && !parked && (getRegU32(&context, 29) & ~PS2_RAM_MASK) != 0u)
+                {
+                    std::fprintf(stderr, "[ee-fiber] thread %d starts at 0x%08X with its stack outside main RAM (0x%08X)\n", id,
+                                 context.pc, getRegU32(&context, 29));
+                    std::fflush(stderr);
+                    std::abort();
+                }
+                ee_fibers::run(function, m_rdram, &context, &m_runtime);
+                // The guest may have ended its own thread, and its context with it.
+                const GuestThread *after = thread(id);
+                contextAlive = after != nullptr && after->invocations.size() >= depth;
+            }
+            else
 #if defined(PS2X_P3FES_FRAME_TRACE)
             {
                 p3fes_frame_trace::GuestScope frameTraceScope(context.pc, 0u, true);
@@ -856,7 +921,8 @@ void EeScheduler::run()
 #else
             function(m_rdram, &context, &m_runtime);
 #endif
-            saveSharedVu0Random(context);
+            if (contextAlive)
+                saveSharedVu0Random(context);
             m_guestExecuting.store(false, std::memory_order_release);
             m_insideInterrupt = false;
         }
@@ -1390,6 +1456,17 @@ void EeScheduler::sleepCurrent()
         setReturnS32(&self->activeContext(), KE_OK);
         return;
     }
+    if (ee_fibers::sleepReturns)
+    {
+        // blockCurrent without its throw.
+        self->wait = EeWaitState{EeWaitReason::Sleep, std::monostate{}};
+        self->status = self->suspendCount == 0 ? EeThreadStatus::Waiting : EeThreadStatus::WaitingSuspended;
+        logHandoff("block", self);
+        m_currentThreadId = 0;
+        publishSnapshot();
+        ee_fibers::sleepBlocked = true;
+        return;
+    }
     blockCurrent(EeWaitState{EeWaitReason::Sleep, std::monostate{}});
 }
 
@@ -1837,7 +1914,7 @@ int EeScheduler::setAlarm(uint16_t ticks,
     m_alarms.emplace(id, EeAlarm{id, ticks, handler, argument, gp, sp});
     const uint64_t tickCount = ticks == 0u ? 1u : static_cast<uint64_t>(ticks);
     scheduleEvent(m_eeCycle + tickCount * kAlarmTickCycles,
-                  std::chrono::steady_clock::now() + std::chrono::microseconds(tickCount * kAlarmTickMicroseconds),
+                  std::chrono::steady_clock::now() + sceneDuration(std::chrono::microseconds(tickCount * kAlarmTickMicroseconds), m_sceneForward),
                   EeEvent{EeEventType::Alarm, static_cast<uint32_t>(id), 0});
     return id;
 }
@@ -1877,7 +1954,7 @@ void EeScheduler::queueInvocation(GuestInvocation invocation)
         SET_GPR_U32(&invocation.context, 29, invocationStackTop());
     }
     invocation.sequence = ++m_invocationSequence;
-    owner->invocations.push_back(std::move(invocation));
+    pushInvocation(*owner, std::move(invocation));
     logHandoff("invoke", owner);
     publishSnapshot();
     noteTransferThrow();
@@ -1897,7 +1974,7 @@ void EeScheduler::queueInvocation(GuestInvocation invocation)
             SET_GPR_U32(&it->context, 29, invocationStackTop());
         }
         it->sequence = ++m_invocationSequence;
-        owner->invocations.push_back(std::move(*it));
+        pushInvocation(*owner, std::move(*it));
     }
     logHandoff("invoke-seq", owner);
     publishSnapshot();
@@ -2432,6 +2509,7 @@ void dumpBranchRing(const char *why);
 void EeScheduler::makeDormant(GuestThread &item)
 {
     { static int n = 0; if (item.id == 1 && n++ < 1) dumpBranchRing("main thread dormant"); }
+    discardHostStacks(item);
     removeReady(item);
     removeFromWaitObject(item);
     item.status = EeThreadStatus::Dormant;
@@ -2708,11 +2786,23 @@ void EeScheduler::processDueDeadlines()
                     }
                 }
                 g_busyCyclesThisField = 0u;
+                const bool wasForwarding = m_sceneForward;
+                m_sceneForward = p3fes_scene_forward::sample(m_rdram);
                 ps2AudioOnVBlank(); // SPU2 output to the host sound pipe (ps2_runtime.cpp)
                 // Pace against the host clock, but never "catch up": after a stretch slower than real time
                 // (loading, a heavy scene), restart the schedule from now instead of running fields back to back.
                 auto hostBase = scheduled.hostDeadline;
                 const auto hostNow = std::chrono::steady_clock::now();
+                if (wasForwarding != m_sceneForward)
+                {
+                    // An alarm can have been scheduled several fields ahead under the previous rate.
+                    // Re-anchor it on this field without changing its guest cycle or delivery order.
+                    std::lock_guard lock(m_eventMutex);
+                    for (auto &pending : m_deadlines)
+                        if (pending.event.type == EeEventType::Alarm && pending.deadlineCycle >= scheduled.deadlineCycle)
+                            pending.hostDeadline = hostNow + sceneDuration(
+                                eeCyclesToHostDuration(pending.deadlineCycle - scheduled.deadlineCycle), m_sceneForward);
+                }
                 // PS2X_PACE_DIAG=1: every 300 fields, how often the schedule was restarted, the host time
                 // given up by it, and the longest gap between two consecutive fields.
                 {
@@ -2754,14 +2844,14 @@ void EeScheduler::processDueDeadlines()
                     const int parsed = v && *v ? std::atoi(v) : 15;
                     return parsed >= 1 && parsed <= 600 ? parsed : 15;
                 }();
-                if (hostBase + catchUpFields * kVBlankPeriod < hostNow)
+                if (wasForwarding != m_sceneForward || hostBase + catchUpFields * sceneDuration(kVBlankPeriod, m_sceneForward) < hostNow)
                     hostBase = hostNow;
                 scheduleEvent(scheduled.deadlineCycle + kVBlankDurationCycles,
-                              hostBase + kVBlankDuration,
+                              hostBase + sceneDuration(kVBlankDuration, m_sceneForward),
                               EeEvent{EeEventType::VBlankEnd, 0, m_vsyncTick + 1u});
                 g_nextVBlankStartCycle = scheduled.deadlineCycle + kVBlankPeriodCycles;
                 scheduleEvent(scheduled.deadlineCycle + kVBlankPeriodCycles,
-                              hostBase + kVBlankPeriod,
+                              hostBase + sceneDuration(kVBlankPeriod, m_sceneForward),
                               EeEvent{EeEventType::VBlankStart, 0, 0});
             }
             processEvent(scheduled.event);
@@ -2957,7 +3047,7 @@ void EeScheduler::waitForEvent()
         const auto now = std::chrono::steady_clock::now();
         const uint32_t fields = frameCap().fields;
         const bool moviePlaying = g_frameCapIpuTick != 0u && m_vsyncTick - g_frameCapIpuTick < 30u;
-        if (!moviePlaying && now - g_slipFrameStart >= fields * kVBlankPeriod - std::chrono::microseconds(500))
+        if (!moviePlaying && now - g_slipFrameStart >= fields * sceneDuration(kVBlankPeriod, m_sceneForward) - std::chrono::microseconds(500))
         {
             const ScheduledEvent *vblank = nullptr;
             for (const ScheduledEvent &item : m_deadlines)
@@ -3010,10 +3100,10 @@ void EeScheduler::waitForEvent()
         // the game's sound drivers loaded (EE timer ticks all through the frame) that held the game
         // at 93 % speed with the thread only 81 % busy. PS2X_TIMER_PACE=now restores the old rule.
         static const bool paceFromNow = [] { const char *v = std::getenv("PS2X_TIMER_PACE"); return v && std::strcmp(v, "now") == 0; }();
-        auto timerHostDeadline = std::chrono::steady_clock::now() + eeCyclesToHostDuration(timerCycles);
+        auto timerHostDeadline = std::chrono::steady_clock::now() + sceneDuration(eeCyclesToHostDuration(timerCycles), m_sceneForward);
         const uint64_t timerCycle = m_eeCycle + timerCycles;
         if (!paceFromNow && hostDeadline != std::chrono::steady_clock::time_point::max() && timerCycle < deadlineCycle)
-            timerHostDeadline = std::min(timerHostDeadline, hostDeadline - eeCyclesToHostDuration(deadlineCycle - timerCycle));
+            timerHostDeadline = std::min(timerHostDeadline, hostDeadline - sceneDuration(eeCyclesToHostDuration(deadlineCycle - timerCycle), m_sceneForward));
         if (timerHostDeadline < hostDeadline)
         {
             deadlineCycle = m_eeCycle + timerCycles;
@@ -3062,8 +3152,8 @@ void EeScheduler::scheduleEvent(uint64_t deadlineCycle,
                 if (item.event.type != EeEventType::VBlankStart)
                     continue;
                 const auto scheduled = deadlineCycle <= item.deadlineCycle
-                    ? item.hostDeadline - eeCyclesToHostDuration(item.deadlineCycle - deadlineCycle)
-                    : item.hostDeadline + eeCyclesToHostDuration(deadlineCycle - item.deadlineCycle);
+                    ? item.hostDeadline - sceneDuration(eeCyclesToHostDuration(item.deadlineCycle - deadlineCycle), m_sceneForward)
+                    : item.hostDeadline + sceneDuration(eeCyclesToHostDuration(deadlineCycle - item.deadlineCycle), m_sceneForward);
                 hostDeadline = std::min(hostDeadline, scheduled);
                 break;
             }

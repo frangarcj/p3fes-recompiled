@@ -14,7 +14,6 @@
 //   conv.terminate();
 
 import { FFmpeg } from '../vendor/ffmpeg/ffmpeg/index.js';
-import { toBlobURL } from '../vendor/ffmpeg/util/index.js';
 
 // Bump whenever the ffmpeg arguments (or the validation rules) below change. The page
 // stores it next to cached MP4s so stale conversions are redone.
@@ -55,33 +54,97 @@ function canUseThreads() {
   return typeof SharedArrayBuffer !== 'undefined' && globalThis.crossOriginIsolated === true;
 }
 
-async function loadCore(ffmpeg, { mt, coreBaseURL, onLog }) {
+function withTimeout(promise, ms, message, onTimeout) {
+  let timer;
+  const t = new Promise((_, rej) => { timer = setTimeout(() => { try { onTimeout?.(); } catch { /* ignore */ } rej(new Error(message)); }, ms); });
+  return Promise.race([promise, t]).finally(() => clearTimeout(timer));
+}
+
+/**
+ * Download `url` and re-serve it from a same-origin blob: URL (what makes Worker + dynamic
+ * import() work across origins: the "cannot construct a Worker from cross-origin script"
+ * problem). Unlike @ffmpeg/util toBlobURL it reports progress and gives up when no byte arrives
+ * for `stallMs` (a connection that hangs would otherwise block forever).
+ */
+async function fetchBlobURL(url, mime, { stallMs = 30000, onBytes } = {}) {
+  const ac = new AbortController();
+  let timer;
+  const arm = () => { clearTimeout(timer); timer = setTimeout(() => ac.abort(), stallMs); };
+  arm();
+  try {
+    const res = await fetch(url, { signal: ac.signal });
+    if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
+    const total = +res.headers.get('content-length') || 0;
+    const parts = [];
+    let loaded = 0;
+    if (res.body && res.body.getReader) {
+      const reader = res.body.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        arm();
+        parts.push(value);
+        loaded += value.length;
+        onBytes?.(value.length, loaded, total);
+      }
+    } else {
+      const buf = new Uint8Array(await res.arrayBuffer());
+      parts.push(buf); loaded = buf.length; onBytes?.(buf.length, loaded, total);
+    }
+    return URL.createObjectURL(new Blob(parts, { type: mime }));
+  } catch (e) {
+    if (ac.signal.aborted) throw new Error(`download stalled (no data for ${stallMs / 1000} s): ${url}`);
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Blob URLs of each core flavour, kept for the life of the page so a restart of the wasm worker
+// (stall recovery, recycling) does not download 30 MB again.
+const coreUrlCache = new Map();
+
+async function coreUrls(pkg, base, { mt, onLog, onCoreBytes, downloadStallMs }) {
+  const key = `${pkg}|${base}`;
+  if (coreUrlCache.has(key)) return coreUrlCache.get(key);
+  onLog?.(`[movies] fetching ffmpeg core (${mt ? 'mt' : 'st'}) from ${base}`);
+  const files = [
+    ['coreURL', `${base}/ffmpeg-core.js`, 'text/javascript'],
+    ['wasmURL', `${base}/ffmpeg-core.wasm`, 'application/wasm'],
+    ...(mt ? [['workerURL', `${base}/ffmpeg-core.worker.js`, 'text/javascript']] : []),
+  ];
+  const urls = {};
+  let loaded = 0;
+  // sequentially: one stalled connection must not hide behind the others, and progress is a single counter
+  for (const [name, url, mime] of files) {
+    urls[name] = await fetchBlobURL(url, mime, { stallMs: downloadStallMs, onBytes: (n) => { loaded += n; onCoreBytes?.(loaded); } });
+  }
+  coreUrlCache.set(key, urls);
+  return urls;
+}
+
+async function loadCore(ffmpeg, { mt, coreBaseURL, onLog, onCoreBytes, downloadStallMs, loadTimeoutMs }) {
   const pkg = mt ? 'core-mt' : 'core';
   const bases = coreBaseURL ? [coreBaseURL] : CORE_CDNS.map(
     (c) => `${c}/@ffmpeg/${pkg}@${FFMPEG_CORE_VERSION}/dist/esm`);
   let lastErr;
   for (const base of bases) {
     try {
-      // toBlobURL fetches with CORS and re-serves from a same-origin blob: URL, which is
-      // what makes the Worker + dynamic import() work across origins (the well-known
-      // "cannot construct a Worker from cross-origin script" problem). The wrapper's own
-      // worker.js is vendored same-origin, so no classWorkerURL hack is needed.
-      onLog?.(`[movies] fetching ffmpeg core (${mt ? 'mt' : 'st'}) from ${base}`);
-      const [coreURL, wasmURL, workerURL] = await Promise.all([
-        toBlobURL(`${base}/ffmpeg-core.js`, 'text/javascript'),
-        toBlobURL(`${base}/ffmpeg-core.wasm`, 'application/wasm'),
-        mt ? toBlobURL(`${base}/ffmpeg-core.worker.js`, 'text/javascript') : undefined,
-      ]);
+      const urls = await coreUrls(pkg, base, { mt, onLog, onCoreBytes, downloadStallMs });
       onLog?.('[movies] core downloaded, instantiating wasm');
-      await ffmpeg.load({ coreURL, wasmURL, ...(workerURL ? { workerURL } : {}) });
+      // ffmpeg.load() never settles when the worker cannot start or the wasm cannot compile
+      // (the wrapper does not listen to worker errors): bound it.
+      await withTimeout(ffmpeg.load(urls), loadTimeoutMs, `ffmpeg.wasm did not start within ${loadTimeoutMs / 1000} s`, () => ffmpeg.terminate());
       onLog?.('[movies] core ready');
       return;
     } catch (e) {
       lastErr = e;
       onLog?.(`ffmpeg core load failed from ${base}: ${e?.message || e}`);
+      if (/did not start/.test(String(e?.message))) break; // the other CDN serves the same bytes
     }
   }
-  throw new Error(`Could not load ffmpeg.wasm core: ${lastErr?.message || lastErr}`);
+  throw Object.assign(new Error(`Could not load ffmpeg.wasm core: ${lastErr?.message || lastErr}`),
+    { network: /Failed to fetch|download stalled|HTTP \d+|NetworkError|Load failed/i.test(String(lastErr?.message || lastErr)) });
 }
 
 /**
@@ -99,12 +162,17 @@ async function loadCore(ffmpeg, { mt, coreBaseURL, onLog }) {
  *        with `-threads 12` or `auto` on a 16-core machine), so never raise this above 8.
  * @param {number} [opts.stallMs=90000]  abort a conversion that produced no ffmpeg output
  *        or progress for this long.
- * @param {number} [opts.recycleAfter=0]  terminate/reload the wasm worker every N movies
- *        (wasm heap never shrinks). 0 = never.
+ * @param {number} [opts.recycleAfter=12]  terminate/reload the wasm worker every N movies
+ *        (the wasm heap never shrinks, and a worker that died of OOM never answers). 0 = never.
  * @param {string} [opts.coreBaseURL]  override the core location (testing / vendoring).
+ * @param {(loadedBytes:number)=>void} [opts.onCoreBytes]  progress of the core download.
+ * @param {number} [opts.downloadStallMs=30000]  give up a core download that receives no data for this long.
+ * @param {number} [opts.loadTimeoutMs=90000]  give up an ffmpeg.wasm start (compile + worker start) after this long.
+ * @param {number} [opts.execTimeoutMs=1500000]  hard ceiling for one ffmpeg run (even if it keeps logging).
  */
 export async function createMovieConverter({
-  onLog, threads = 'auto', preset, x264Threads, stallMs = 90000, recycleAfter = 0, coreBaseURL,
+  onLog, threads = 'auto', preset, x264Threads, stallMs = 90000, recycleAfter = 12, coreBaseURL,
+  onCoreBytes, downloadStallMs = 30000, loadTimeoutMs = 90000, execTimeoutMs = 1500000,
 } = {}) {
   let mt = threads === 'mt' || (threads === 'auto' && canUseThreads());
   if (mt && !canUseThreads()) {
@@ -122,6 +190,8 @@ export async function createMovieConverter({
   let curDuration = 0;
   let terminated = false;
   let lastActivity = 0;
+  let loadGen = 0;       // bumped by drop(): a load that finishes after it is discarded
+  let loadingFF = null;  // instance being loaded (so drop() can kill it)
 
   const log = (s) => onLog?.(s);
 
@@ -149,7 +219,20 @@ export async function createMovieConverter({
           if (!(frac >= 0 && frac <= 1.5) && curDuration > 0 && time > 0) frac = time / 1e6 / curDuration;
           if (Number.isFinite(frac)) curProgress(Math.max(0, Math.min(1, frac)));
         });
-        await loadCore(f, { mt, coreBaseURL, onLog: log });
+        const gen = ++loadGen;
+        loadingFF = f;
+        try {
+          await loadCore(f, {
+            mt, coreBaseURL, onLog: log, downloadStallMs, loadTimeoutMs,
+            onCoreBytes: (n) => { lastActivity = Date.now(); onCoreBytes?.(n); },
+          });
+        } catch (e) {
+          try { f.terminate(); } catch { /* ignore */ }
+          throw e;
+        } finally {
+          if (loadingFF === f) loadingFF = null;
+        }
+        if (gen !== loadGen || terminated) { try { f.terminate(); } catch { /* ignore */ } throw new Error('Movie converter was reset while loading'); }
         ffmpeg = f;
         return f;
       })().finally(() => { loading = null; });
@@ -158,6 +241,8 @@ export async function createMovieConverter({
   }
 
   function drop() {
+    loadGen++;
+    if (loadingFF) { try { loadingFF.terminate(); } catch { /* ignore */ } loadingFF = null; }
     if (ffmpeg) { try { ffmpeg.terminate(); } catch { /* ignore */ } }
     ffmpeg = null;
     done = 0;
@@ -177,7 +262,9 @@ export async function createMovieConverter({
       sink = null;
     }
     // The wasm ffprobe reports a non-zero exit code even on success, so judge by its JSON.
-    try { return JSON.parse(text); } catch {
+    // Log lines of an earlier run can still arrive from the multi-thread core: parse from the
+    // first line that is exactly "{" (ffprobe's JSON starts there).
+    try { return JSON.parse(text.slice(Math.max(0, text.search(/^\{$/m)))); } catch {
       throw new Error(`unreadable or unsupported movie (ffprobe code ${rc}: ${text.replace(/\s+/g, ' ').slice(0, 200)})`);
     }
   }
@@ -213,7 +300,7 @@ export async function createMovieConverter({
       onProgress?.(0);
 
       log(`[movies] ${stem}: transcoding`);
-      const rc = await f.exec(recipeArgs(inPath, outPath, { preset, threads: encThreads() }));
+      const rc = await f.exec(recipeArgs(inPath, outPath, { preset, threads: encThreads() }), execTimeoutMs);
       if (rc !== 0) {
         const tail = lastLog.slice(-12).join('\n');
         if (hasAudio && /decoder.*adpcm_adx|adpcm_adx.*not found|Decoder .* not found/i.test(tail)) {
@@ -285,12 +372,15 @@ export async function createMovieConverter({
       // single-thread core. If that works, stay on it; if it fails too the movie itself is
       // bad (not the core), so report that error and keep the multi-thread core.
       log(`[movies] ${stem}: multi-thread core failed (${String(e.message).split('\n')[0]}); retrying single-thread`);
+      // A stall or a failed start condemns the mt core for good (otherwise every movie would
+      // first burn the stall timeout); any other error may just be this movie.
+      const condemned = /stalled|did not start|Could not load/.test(String(e.message));
       drop();
       mt = false;
       try {
         return await guarded(stem, input, onProgress);
       } catch (e2) {
-        mt = true;
+        if (!condemned) mt = true;
         drop();
         throw e2;
       }
@@ -298,8 +388,28 @@ export async function createMovieConverter({
   }
 
   // Download/compile the core now (first call is ~30 MB from the CDN, cached afterwards),
-  // so a failure shows up here and convert() timings are pure transcode time.
-  await ensure();
+  // so a failure shows up here and convert() timings are pure transcode time. A multi-thread
+  // core that cannot start, or that cannot even run a trivial ffprobe, is replaced by the
+  // single-thread one right away instead of failing every movie later.
+  async function selfTest() {
+    const f = await ensure();
+    // (not `-version`: that path exits the wasm runtime and kills the instance)
+    await withTimeout((async () => {
+      await f.writeFile('/selftest.bin', new Uint8Array(64));
+      await f.ffprobe(['-v', 'quiet', '/selftest.bin'], 20000);
+      await f.deleteFile('/selftest.bin');
+    })(), 30000, 'ffmpeg.wasm did not answer a trivial command', () => drop());
+  }
+  try {
+    await selfTest();
+  } catch (e) {
+    // No point in downloading the other core when the network itself is the problem.
+    if (!mt || terminated || threads === 'mt' || e.network) throw e;
+    log(`[movies] multi-thread core unusable (${String(e.message).split('\n')[0]}); using the single-thread core`);
+    drop();
+    mt = false;
+    await selfTest();
+  }
 
   let chain = Promise.resolve();
   return {

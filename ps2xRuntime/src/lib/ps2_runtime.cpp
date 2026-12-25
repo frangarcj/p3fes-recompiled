@@ -12,6 +12,7 @@
 #include "runtime/ee_scheduler.h"
 #include "ThreadNaming.h"
 #include "Kernel/Stubs/Audio.h"
+#include "Kernel/ee_fibers.h"
 #include "Kernel/Stubs/GS.h"
 #include "Kernel/Stubs/MPEG.h"
 #include "ps2_host_backend.h"
@@ -22,6 +23,7 @@
 #include "game_overrides/p3fes_frame_trace.h"
 #endif
 
+#include <utility>
 #include <unordered_set>
 #include <iostream>
 #include <stdexcept>
@@ -1363,6 +1365,42 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
     {
         std::cerr << "[ps2xIOP] failed to compute ELF CRC32 for '" << elfPath << "'" << std::endl;
     }
+    // Persona 3 FES (SLUS-21621) with only its data changed, e.g. a fan translation: the recompiled code is the
+    // original's whatever the file holds, so when the code range 0x100008..0x5A1D4C (every recompiled function,
+    // no strings) matches the original byte for byte, identify the ELF as the original so the game's overrides
+    // and ROM0 profile still apply. The data tool (web/lib/elf.js) uses the same range and rejects code patches.
+    {
+        constexpr uint32_t kP3fesElfCrc = 0x9B2AF129u;
+        constexpr uint32_t kP3fesCodeBegin = 0x00100008u;
+        constexpr uint32_t kP3fesCodeEnd = 0x005A1D4Cu;
+        constexpr uint32_t kP3fesCodeCrc = 0x14056C10u;
+        if (elfCrc32Valid && elfCrc32 != kP3fesElfCrc && m_cpuContext.pc >= kP3fesCodeBegin &&
+            m_cpuContext.pc < kP3fesCodeEnd && kP3fesCodeEnd <= PS2_RAM_SIZE)
+        {
+            uint32_t table[256];
+            for (uint32_t i = 0; i < 256u; ++i)
+            {
+                uint32_t v = i;
+                for (uint32_t bit = 0; bit < 8u; ++bit)
+                    v = (v & 1u) ? (0xEDB88320u ^ (v >> 1u)) : (v >> 1u);
+                table[i] = v;
+            }
+            const uint8_t *ram = m_memory.getRDRAM();
+            uint32_t crc = 0xFFFFFFFFu;
+            for (uint32_t a = kP3fesCodeBegin; a < kP3fesCodeEnd; ++a)
+                crc = table[(crc ^ ram[a]) & 0xFFu] ^ (crc >> 8u);
+            crc ^= 0xFFFFFFFFu;
+            if (crc == kP3fesCodeCrc)
+            {
+                std::fprintf(stderr,
+                             "[elf] CRC32 0x%08X: modified SLUS-21621 with original code, data changes are used; "
+                             "identified as 0x%08X\n",
+                             elfCrc32, kP3fesElfCrc);
+                std::fflush(stderr);
+                elfCrc32 = kP3fesElfCrc;
+            }
+        }
+    }
     ps2x::iop::GameIdentity identity;
     identity.elfName = module.name;
     identity.entryPoint = m_cpuContext.pc;
@@ -1608,6 +1646,8 @@ bool PS2Runtime::replaceFunction(uint32_t address, RecompiledFunction func)
         return false;
     }
 
+    if (ee_fibers::kStackCode && g_functionTable.table[slot] == nullptr)
+        std::fprintf(stderr, "[function-table] 0x%08X is not the start of a function: a hook there only runs if something jumps to it\n", address);
     g_functionTable.table[slot] = func;
     return true;
 }
@@ -2225,19 +2265,18 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
         // be re-entered through its resume switch (RenderWare's pipeline callbacks did this ~20 times a frame, five
         // levels each). Only guest code on the EE thread gets here, so a plain counter bounds jump chains that never
         // return (state machines); past the bound, and when a checkpoint is due (above), the old path is taken.
-        static int s_tailDepth = 0;
         static const bool tailCalls = []
         {
             const char *v = std::getenv("PS2X_TAIL_CALLS");
             return !v || v[0] != '0';
         }();
         ctx->pc = targetPc;
-        if (tailCalls && s_tailDepth < 32)
+        if (tailCalls && ee_fibers::tailDepth < 32)
         {
             struct DepthGuard
             {
-                DepthGuard() { ++s_tailDepth; }
-                ~DepthGuard() { --s_tailDepth; }
+                DepthGuard() { ++ee_fibers::tailDepth; }
+                ~DepthGuard() { --ee_fibers::tailDepth; }
             } guard;
             RecompiledFunction tailFn = lookupFunction(targetPc);
             tailFn(rdram, ctx, this);
@@ -2363,6 +2402,8 @@ void PS2Runtime::vu0StartMicroProgram(uint8_t *rdram, R5900Context *ctx, uint32_
     executeVU0Microprogram(rdram, ctx, address);
 }
 
+static bool parkGuest(uint64_t &checkpointSerial) noexcept;
+
 void PS2Runtime::handleSyscall(uint8_t *rdram, R5900Context *ctx)
 {
     handleSyscall(rdram, ctx, 0);
@@ -2380,7 +2421,36 @@ void PS2Runtime::handleSyscall(uint8_t *rdram, R5900Context *ctx, uint32_t encod
                                    ? encodedSyscallId
                                    : getRegU32(ctx, 3); // $v1 / $3 is the EE kernel syscall number
 
-    if (ps2_syscalls::dispatchNumericSyscall(syscallId, rdram, ctx, this))
+    if (ee_fibers::kStackCode ? ee_fibers::isCurrent(ctx) : ee_fibers::canPark(ctx))
+    {
+        // A syscall that blocks or yields throws out of the kernel code only as far as here: the generated code that
+        // made it waits on its own stack and goes on after the syscall.
+        const uint32_t resumePc = ctx->pc;
+        bool transferred = false;
+        try
+        {
+            constexpr uint32_t kSleepThread = 0x32u;
+            ee_fibers::sleepReturns = syscallId == kSleepThread;
+            const bool handled = ps2_syscalls::dispatchNumericSyscall(syscallId, rdram, ctx, this);
+            ee_fibers::sleepReturns = false;
+            transferred = std::exchange(ee_fibers::sleepBlocked, false);
+            if (handled && !transferred)
+                return;
+        }
+        catch (const EeDispatcherTransfer &)
+        {
+            ee_fibers::sleepReturns = false;
+            transferred = true;
+        }
+        if (transferred)
+        {
+            // The thread may be gone (ExitThread) or have been sent elsewhere: then the old way, from ctx->pc.
+            if (!parkGuest(m_eeCheckpointSerial) || ctx->pc != resumePc)
+                throw EeDispatcherTransfer{};
+            return;
+        }
+    }
+    else if (ps2_syscalls::dispatchNumericSyscall(syscallId, rdram, ctx, this))
     {
         return;
     }
@@ -3055,8 +3125,24 @@ namespace
     PS2Runtime::RecompiledFunction g_perfFrameOriginal = nullptr;
     void perfFrameTrampoline(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (ee_fibers::kStackCode) // every call goes through the table and none through the dispatcher
+            ps2_perf::guestEntry(g_perfFramePc.load(std::memory_order_relaxed));
         g_perfFrameOriginal(rdram, ctx, runtime);
     }
+}
+
+// Leaves the guest's host stack where it is and goes to the scheduler. Other guest contexts run meanwhile: what the
+// callers on this stack compare against (dispatchGuestBranch) is put back. False: this stack has to unwind.
+static bool parkGuest(uint64_t &checkpointSerial) noexcept
+{
+    const uint64_t savedCheckpointSerial = checkpointSerial;
+    const uint32_t savedJumpSerial = g_guestJumpSerial.load(std::memory_order_relaxed);
+    const uint32_t savedSample = g_ps2EeSampleCurrent.load(std::memory_order_relaxed);
+    const bool goOn = ee_fibers::park();
+    checkpointSerial = savedCheckpointSerial;
+    g_guestJumpSerial.store(savedJumpSerial, std::memory_order_relaxed);
+    g_ps2EeSampleCurrent.store(savedSample, std::memory_order_relaxed);
+    return goOn;
 }
 
 bool PS2Runtime::eeCheckpointSlow(uint32_t cycles) noexcept
@@ -3086,6 +3172,10 @@ bool PS2Runtime::eeCheckpointSlow(uint32_t cycles) noexcept
         const long parsed = value ? std::strtol(value, nullptr, 10) : 1024;
         return static_cast<int32_t>(parsed < 0 ? 0 : (parsed > 65536 ? 65536 : parsed));
     }();
+    // Code for guests with their own stack never goes through dispatchGuestBranch, which settles this otherwise: left
+    // unsettled, every loop iteration of the guest visited the scheduler (dorm lounge: 549,000 visits a second).
+    if (g_callTraceSetting.load(std::memory_order_relaxed) == 2u && std::getenv("PS2X_EE_TRACE_CALLS") == nullptr)
+        g_callTraceSetting.store(0u, std::memory_order_relaxed);
     m_eeQuantum = (branchRingEnabled() || g_callTraceSetting.load(std::memory_order_relaxed) != 0u)
                       ? 0
                       : configuredQuantum;
@@ -3096,8 +3186,93 @@ bool PS2Runtime::eeCheckpointSlow(uint32_t cycles) noexcept
     m_eeBudgetStart = m_eeQuantum;
     m_eeBudget = m_eeQuantum;
     const bool due = m_eeScheduler->checkpointDue(charged);
+    ++ee_fibers::checkpoints;
+    ee_fibers::checkpointsDue += due;
+    if (due && ee_fibers::onFiber())
+    {
+        if (ee_fibers::atomicDepth != 0)
+        {
+            ++ee_fibers::checkpointsAtomic;
+            m_eeBudgetStart = m_eeBudget = 0; // visit the scheduler at the first checkpoint outside
+            return false;
+        }
+        if (parkGuest(m_eeCheckpointSerial))
+            return false; // the scheduler has been visited: the caller just goes on
+    }
     if (due) ++m_eeCheckpointSerial;
     return due;
+}
+
+void PS2Runtime::eeCheckpointStack(uint32_t cycles)
+{
+    // On a guest's own stack the visit has been made by the time this returns, unless the stack has to unwind.
+    if (eeCheckpointSlow(cycles) && ee_fibers::onFiber())
+        throw EeDispatcherTransfer{};
+}
+
+void PS2Runtime::eeWaitTransferred(R5900Context *ctx, uint32_t resumePc)
+{
+    if (!ee_fibers::isCurrent(ctx))
+    {
+        // A temporary context that a native hook made: the scheduler does not know it.
+        std::fprintf(stderr, "[ee-fiber] a guest call from native code waits at 0x%08X\n", resumePc);
+        throw EeDispatcherTransfer{};
+    }
+    // The thread may be gone or have been sent elsewhere.
+    if (!parkGuest(m_eeCheckpointSerial) || ctx->pc != resumePc)
+        throw EeDispatcherTransfer{};
+}
+
+void PS2Runtime::eeGuestCall(uint8_t *rdram, R5900Context *ctx, uint32_t targetPc, uint32_t returnPc)
+{
+    ctx->pc = targetPc;
+    // Bounds call chains without loops; the callee charges its own entry.
+    if (__builtin_expect(m_eeBudget <= 0, 0))
+        eeCheckpointStack(0u);
+    uint32_t slot = 0u;
+    RecompiledFunction function = generatedFunctionTableSlot(targetPc, slot) ? g_functionTable.table[slot] : nullptr;
+    if (__builtin_expect(function == nullptr, 0))
+    {
+        reportMissingFunction(rdram, ctx, targetPc, returnPc - 8u, GuestBranchKind::IndirectCall, "JALR");
+        if (missingFunctionPolicy() == MissingFunctionPolicy::SkipCallDebug)
+            return;
+        ctx->pc = targetPc;
+        throw EeDispatcherTransfer{};
+    }
+    const uint32_t sample = g_ps2EeSampleCurrent.load(std::memory_order_relaxed);
+    if (ps2_ee_sample::enabled())
+        g_ps2EeSampleCurrent.store(targetPc, std::memory_order_relaxed);
+    function(rdram, ctx, this);
+    if (ps2_ee_sample::enabled())
+        g_ps2EeSampleCurrent.store(sample, std::memory_order_relaxed);
+}
+
+void PS2Runtime::eeGuestJump(uint8_t *rdram, R5900Context *ctx, uint32_t targetPc)
+{
+    ctx->pc = targetPc;
+    if (__builtin_expect(m_eeBudget <= 0, 0))
+        eeCheckpointStack(0u);
+    uint32_t slot = 0u;
+    RecompiledFunction function = generatedFunctionTableSlot(targetPc, slot) ? g_functionTable.table[slot] : nullptr;
+    if (__builtin_expect(function == nullptr, 0))
+    {
+        reportMissingFunction(rdram, ctx, targetPc, 0u, GuestBranchKind::IndirectJump, "JR");
+        ctx->pc = targetPc;
+        throw EeDispatcherTransfer{};
+    }
+    // Jumps nest on the host stack and nothing below goes on until the last one returns, so a chain without end would
+    // eat it. None is known; the stack's guard words would tell too, but later and less clearly.
+    if (++ee_fibers::tailDepth > 1024)
+    {
+        std::fprintf(stderr, "[ee-fiber] 1024 nested guest jumps, the last to 0x%08X\n", targetPc);
+        std::fflush(stderr);
+        std::abort();
+    }
+    struct Guard
+    {
+        ~Guard() { --ee_fibers::tailDepth; }
+    } guard;
+    function(rdram, ctx, this);
 }
 
 [[noreturn]] void PS2Runtime::eeWaitVSyncTicks(uint32_t ticks, uint32_t resumePc)

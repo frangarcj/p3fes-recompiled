@@ -19,6 +19,8 @@ namespace ps2recomp
         std::unordered_set<uint32_t> externalEntryPoints;
         std::unordered_set<uint32_t> resumeEntryPoints;
         std::unordered_set<uint32_t> indirectFallbackEntryPoints;
+        std::unordered_set<uint32_t> delaySlots; // addresses right after a branch or jump
+        uint32_t instructionsEnd = 0u;           // the address after the last instruction
         std::unordered_map<uint32_t, std::vector<uint32_t>> jumpTableTargets;
     };
 

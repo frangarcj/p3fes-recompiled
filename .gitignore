@@ -33,5 +33,7 @@ memcards/
 *.ps2
 build-*/
 p3fes/output/
+p3fes/output-stacks/
+p3fes/output-opt/
 __pycache__/
 /dist/

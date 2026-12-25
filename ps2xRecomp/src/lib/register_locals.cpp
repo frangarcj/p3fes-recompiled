@@ -1,4 +1,5 @@
 #include "ps2recomp/register_locals.h"
+#include "ps2recomp/control_flow_utils.h"
 
 #include <algorithm>
 #include <cctype>
@@ -216,7 +217,8 @@ namespace ps2recomp
         // read or write any register through it.
         bool passesContext(const std::string &text)
         {
-            if (text.find("PS2_CALL_DIRECT(") != std::string::npos || text.find("ctx->r[") != std::string::npos)
+            if (text.find("PS2_CALL_DIRECT(") != std::string::npos ||
+                text.find("PS2_CALL_STACK(") != std::string::npos || text.find("ctx->r[") != std::string::npos)
                 return true;
             size_t pos = 0;
             while ((pos = text.find("ctx", pos)) != std::string::npos)
@@ -294,6 +296,25 @@ namespace ps2recomp
         {
             const size_t first = text.find_first_not_of(" \t");
             return text.substr(0, first == std::string::npos ? 0 : first);
+        }
+    }
+
+    // Guest stack pointers are plain main RAM addresses (the runtime checks them when a thread starts), so what is
+    // addressed from $sp needs neither the test for hardware registers nor the address mask.
+    static void useStackAccesses(std::string &text)
+    {
+        static constexpr std::string_view base = "(ADD32(PS2R_U32(29), ";
+        for (size_t at = text.find(base); at != std::string::npos; at = text.find(base, at + base.size()))
+        {
+            size_t name = at;
+            while (name > 0 && isIdentChar(text[name - 1]))
+                --name;
+            const std::string_view macro = std::string_view(text).substr(name, at - name);
+            if (macro.rfind("READ", 0) == 0 || macro.rfind("WRITE", 0) == 0)
+            {
+                text.insert(name, "PS2_SP_");
+                at += 7;
+            }
         }
     }
 
@@ -429,6 +450,10 @@ namespace ps2recomp
                 break;
             }
         }
+        // What a 128-bit read must store first: only locals that may differ from the context. (The older output stores
+        // and loads them all; it stays as it is.)
+        auto vecStoreMask = [](const Line &line) -> Mask
+        { return eeStackCode() ? (line.vecReads & line.dirtyIn) : line.vecReads; };
         const Mask preserved = trustCalleeSaved() ? kCalleeSaved : 0u;
         auto returnStoreMask = [&](const Line &line) -> Mask
         {
@@ -583,7 +608,7 @@ namespace ps2recomp
                 }
                 else
                 {
-                    in = (out & ~(line.simpleKill | line.vecWrites)) | line.reads | line.vecReads;
+                    in = (out & ~(line.simpleKill | line.vecWrites)) | line.reads | vecStoreMask(line);
                     if (line.hasReturn)
                         in |= returnStoreMask(line);
                     if (line.functionEnd)
@@ -630,7 +655,7 @@ namespace ps2recomp
             }
             else
             {
-                const std::string vecStore = storeCode(line.vecReads);
+                const std::string vecStore = storeCode(vecStoreMask(line));
                 if (!vecStore.empty())
                     before[i] += indent + vecStore + "\n";
                 const std::string vecLoad = loadCode(line.vecWrites);
@@ -691,6 +716,8 @@ namespace ps2recomp
                 result += "    " + startLoad + "\n";
             result += after[i];
         }
+        if (eeStackCode())
+            useStackAccesses(result);
         return result;
     }
 }

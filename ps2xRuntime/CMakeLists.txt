@@ -472,6 +472,11 @@ add_library(ps2_runtime ${PS2X_RUNTIME_LIBRARY_TYPE}
     src/lib/game_overrides/p3fes_native_rw_math.cpp
     src/lib/game_overrides/p3fes_native_hanim.cpp
     src/lib/game_overrides/p3fes_native_frame_cuts.cpp
+    src/lib/game_overrides/p3fes_scene_forward.cpp
+    src/lib/game_overrides/p3fes_gameplay.cpp
+    src/lib/game_overrides/p3fes_gameplay_options.cpp
+    src/lib/game_overrides/p3fes_native_config.cpp
+    src/lib/game_overrides/p3fes_backlog.cpp
     src/lib/game_overrides/p3fes_native_dialogue.cpp
     src/lib/game_overrides/p3fes_native_ui.cpp
     src/lib/game_overrides/p3fes_native_fnprof.cpp
@@ -573,13 +578,48 @@ target_sources(ps2_runtime PRIVATE
     ${KERNEL_SRC_FILES}
 )
 
+# Where the recompiled code is. Code generated with PS2RECOMP_EE_STACKS=1 needs PS2X_EE_STACK_CODE=ON and code
+# generated without it needs OFF.
+set(PS2X_RUNNER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/runner" CACHE PATH "Directory of the recompiled code")
+option(PS2X_EE_STACK_CODE "The recompiled code runs each guest context on its own host stack" OFF)
+if(PS2X_EE_STACK_CODE)
+    target_compile_definitions(ps2_runtime PUBLIC PS2X_EE_STACK_CODE=1)
+endif()
 file(GLOB RUNNER_SRC_FILES CONFIGURE_DEPENDS
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/runner/*.cpp"
+    "${PS2X_RUNNER_DIR}/*.cpp"
 )
 
-set(RUNNER_MAIN_CPP "${CMAKE_CURRENT_SOURCE_DIR}/src/runner/main.cpp")
+# Code of p3fes/scripts/opt/p3fes_opt.py: takes the place of the files it lists, function table included.
+set(PS2X_OPT_DIR "" CACHE PATH "Directory of the code written by the whole-program optimiser (empty: none)")
+set(PS2X_OPT_FLAGS "-O2" CACHE STRING "Optimisation of that code")
+set(PS2X_OPT_SRC_FILES "")
+if(PS2X_OPT_DIR)
+    if(NOT PS2X_EE_STACK_CODE)
+        message(FATAL_ERROR "PS2X_OPT_DIR needs PS2X_EE_STACK_CODE")
+    endif()
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${PS2X_OPT_DIR}/replaced.txt")
+    file(STRINGS "${PS2X_OPT_DIR}/replaced.txt" PS2X_REPLACED)
+    if(PS2X_REPLACED STREQUAL "") # written with --switchable
+        set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/src/opt_code.cpp" PROPERTIES COMPILE_DEFINITIONS PS2X_OPT_SWITCHABLE=1)
+    endif()
+    list(TRANSFORM PS2X_REPLACED PREPEND "${PS2X_RUNNER_DIR}/")
+    list(REMOVE_ITEM RUNNER_SRC_FILES ${PS2X_REPLACED} "${PS2X_RUNNER_DIR}/register_functions.cpp")
+    file(GLOB PS2X_OPT_SRC_FILES CONFIGURE_DEPENDS "${PS2X_OPT_DIR}/opt_*.cpp")
+    list(APPEND PS2X_OPT_SRC_FILES "${CMAKE_CURRENT_SOURCE_DIR}/src/opt_code.cpp")
+    set_source_files_properties(${PS2X_OPT_SRC_FILES} PROPERTIES
+        SKIP_UNITY_BUILD_INCLUSION ON
+        SKIP_PRECOMPILE_HEADERS ON
+        INCLUDE_DIRECTORIES "${PS2X_OPT_DIR}"
+        COMPILE_OPTIONS "${PS2X_OPT_FLAGS};-fno-strict-aliasing;-fwrapv;-ffp-contract=off;-w")
+    list(APPEND RUNNER_SRC_FILES ${PS2X_OPT_SRC_FILES} "${PS2X_OPT_DIR}/register_functions.cpp")
+endif()
+
+set(RUNNER_MAIN_CPP "${PS2X_RUNNER_DIR}/main.cpp")
 set(ROOT_MAIN_CPP "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp")
-set(PS2X_REGISTER_FUNCTIONS_CPP "${CMAKE_CURRENT_SOURCE_DIR}/src/runner/register_functions.cpp")
+set(PS2X_REGISTER_FUNCTIONS_CPP "${PS2X_RUNNER_DIR}/register_functions.cpp")
+if(PS2X_OPT_DIR)
+    set(PS2X_REGISTER_FUNCTIONS_CPP "${PS2X_OPT_DIR}/register_functions.cpp")
+endif()
 
 if(EXISTS "${RUNNER_MAIN_CPP}")
     list(APPEND RUNNER_SRC_FILES "${RUNNER_MAIN_CPP}")

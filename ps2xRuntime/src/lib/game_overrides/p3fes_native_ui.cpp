@@ -1,5 +1,6 @@
 // 2-D user-interface path: probes, and (below) the native sprite/panel drawer. See p3fes_native_ui.h.
 // Local builds include this file from p3fes_native_frame_cuts.cpp (unity style) until it has its own CMake line.
+#include "../Kernel/ee_fibers.h"
 #include "p3fes_native_ui.h"
 #include "p3fes_native_frame_cuts.h"
 #include "p3fes_native_leaf.h"
@@ -191,6 +192,7 @@ namespace p3fes_native_ui
             ctx->r[5] = _mm_set_epi64x(0, static_cast<int64_t>(static_cast<int32_t>(a1)));
             ctx->r[6] = _mm_set_epi64x(0, static_cast<int64_t>(static_cast<int32_t>(a2)));
             ctx->r[31] = _mm_set_epi64x(0, static_cast<int64_t>(static_cast<int32_t>(kSentinel)));
+            ee_fibers::Atomic atomicGuestCall;
             fn(rdram, ctx, runtime);
             for (uint32_t resume = 0u; resume < 100000u && ctx->pc != kSentinel; ++resume)
             {
@@ -359,6 +361,7 @@ namespace p3fes_native_ui
             ctx->f[12] = f12;
             ctx->f[13] = f13;
             ctx->r[31] = _mm_set_epi64x(0, static_cast<int64_t>(static_cast<int32_t>(kSentinel)));
+            ee_fibers::Atomic atomicGuestCall;
             fn(rdram, ctx, runtime);
             for (uint32_t resume = 0u; resume < 100000u && ctx->pc != kSentinel; ++resume)
             {

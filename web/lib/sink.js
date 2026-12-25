@@ -2,6 +2,10 @@
 //   * 'file'  : File System Access API (Chromium) - bytes go straight to the chosen file;
 //   * 'sw'    : a service worker turns the chunks into a normal browser download (Firefox, Safari).
 
+export class SinkError extends Error {
+  constructor(code, message) { super(message); this.code = code; }
+}
+
 export function hasFilePicker() {
   return typeof window !== 'undefined' && typeof window.showSaveFilePicker === 'function';
 }
@@ -22,21 +26,32 @@ export async function openFileSink(suggestedName) {
 
 let swReg = null;
 async function getServiceWorker() {
+  if (!navigator.serviceWorker) throw new SinkError('no-sw', 'Service workers are not available in this browser window (private browsing?)');
   if (!swReg) swReg = await navigator.serviceWorker.register(new URL('../sw.js', import.meta.url), { scope: new URL('../', import.meta.url).pathname });
   const reg = swReg;
   if (!reg.active) {
     const sw = reg.installing || reg.waiting;
     await new Promise((resolve, reject) => {
-      if (!sw) return reject(new Error('Service worker is not available'));
+      if (!sw) return reject(new SinkError('sw-timeout', 'Service worker is not available'));
       if (sw.state === 'activated') return resolve();
-      sw.addEventListener('statechange', () => { if (sw.state === 'activated') resolve(); else if (sw.state === 'redundant') reject(new Error('Service worker failed to install')); });
+      const timer = setTimeout(() => reject(new SinkError('sw-timeout', 'The download helper did not activate within 15 s')), 15000);
+      sw.addEventListener('statechange', () => {
+        if (sw.state === 'activated') { clearTimeout(timer); resolve(); }
+        else if (sw.state === 'redundant') { clearTimeout(timer); reject(new SinkError('sw-timeout', 'Service worker failed to install')); }
+      });
     });
   }
   return reg.active;
 }
 
-/** Streams through a service worker so the browser writes a normal download to disk. */
-export async function openServiceWorkerSink(filename) {
+/**
+ * Streams through a service worker so the browser writes a normal download to disk.
+ * `onStall({ seconds })` is called (about every 10 s) while the browser is not taking data - an
+ * unanswered "allow downloads?" prompt, a blocked download, a download list that was cleared -
+ * and `onStall({ seconds: 0 })` once it resumes. Nothing is ever dropped while stalled: the page
+ * simply waits, as it has to.
+ */
+export async function openServiceWorkerSink(filename, { onStall, stallAfterMs = 15000, startTimeoutMs = 20000 } = {}) {
   const sw = await getServiceWorker();
   const id = (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random().toString(16).slice(2));
   const { port1, port2 } = new MessageChannel();
@@ -57,14 +72,22 @@ export async function openServiceWorkerSink(filename) {
   frame.src = url;
   document.body.appendChild(frame);
   const keepAlive = setInterval(() => port1.postMessage({ type: 'ping' }), 10000);
-  const timeout = new Promise((_, rej) => setTimeout(() => rej(new Error('The browser did not start the download. Use a Chromium-based browser (Chrome, Edge) for the safest result.')), 20000));
-  await Promise.race([startedPromise, timeout]);
+  let timeoutTimer;
+  const timeout = new Promise((_, rej) => { timeoutTimer = setTimeout(() => rej(new SinkError('download-not-started', 'The browser did not start the download. Use a Chromium-based browser (Chrome, Edge) for the safest result.')), startTimeoutMs); });
+  try { await Promise.race([startedPromise, timeout]); } catch (e) { clearInterval(keepAlive); frame.remove(); throw e; } finally { clearTimeout(timeoutTimer); }
 
   const finish = () => { clearInterval(keepAlive); setTimeout(() => frame.remove(), 5000); };
   const writable = new WritableStream({
     async write(chunk) {
-      while (credits === 0 && !cancelled) await new Promise((r) => { waiter = r; });
-      if (cancelled) throw new Error('The download was cancelled in the browser.');
+      // The service worker grants one credit each time the browser has taken the previous chunk.
+      let since = 0, ticker = null, reported = false;
+      if (credits === 0 && !cancelled) {
+        since = Date.now();
+        ticker = setInterval(() => { const sec = Math.max(1, Math.round((Date.now() - since) / 1000)); if (Date.now() - since >= stallAfterMs) { reported = true; onStall?.({ seconds: sec }); } }, Math.max(10, Math.min(5000, stallAfterMs / 3)));
+      }
+      try { while (credits === 0 && !cancelled) await new Promise((r) => { waiter = r; }); }
+      finally { clearInterval(ticker); if (reported) onStall?.({ seconds: 0 }); }
+      if (cancelled) { finish(); port1.close(); throw new SinkError('download-cancelled', 'The download was cancelled in the browser.'); }
       credits--;
       let buf = chunk;
       if (buf.byteOffset !== 0 || buf.byteLength !== buf.buffer.byteLength) buf = buf.slice();

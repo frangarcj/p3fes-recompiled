@@ -55,6 +55,7 @@ namespace p3fes_native_fnprof
             uint64_t entered = 0u, wrongPc = 0u, incomplete = 0u, calls = 0u, inclIns = 0u, inclCyc = 0u, exclIns = 0u, exclCyc = 0u;
         };
         Acc g_acc[kMax];
+        uint64_t g_total[kMax];
         uint32_t g_addr[kMax];
         GuestFunction g_orig[kMax];
         int g_count = 0;
@@ -73,7 +74,12 @@ namespace p3fes_native_fnprof
                 // measurement sanity: wrappers some other module has replaced since install are not seeing any call
                 uint32_t intact = 0u;
                 for (int i = 0; i < g_count; ++i)
-                    intact += runtime->lookupFunction(g_addr[i]) == g_stubs[i] ? 1u : 0u;
+                {
+                    const bool ok = runtime->lookupFunction(g_addr[i]) == g_stubs[i];
+                    intact += ok ? 1u : 0u;
+                    if (!ok && g_tracing)
+                        std::fprintf(stderr, "[fnprof] wrapper of %08X is no longer in the function table\n", g_addr[i]);
+                }
                 if (intact != static_cast<uint32_t>(g_count))
                     std::fprintf(stderr, "[fnprof] WARNING: only %u of %d wrappers are still in the function table\n", intact, g_count);
             }
@@ -102,6 +108,9 @@ namespace p3fes_native_fnprof
                              static_cast<double>(a.exclIns) / static_cast<double>(a.calls ? a.calls : 1u), static_cast<double>(a.exclCyc) / static_cast<double>(a.calls ? a.calls : 1u),
                              (unsigned long long)a.entered, (unsigned long long)a.wrongPc, (unsigned long long)a.incomplete);
             }
+            if (g_tracing)
+                for (int i = 0; i < g_count; ++i)
+                    std::fprintf(stderr, "[fnprof] total entries %08X = %llu\n", g_addr[i], static_cast<unsigned long long>(g_total[i]));
             for (int i = 0; i < g_count; ++i)
                 g_acc[i] = {};
         }
@@ -109,6 +118,7 @@ namespace p3fes_native_fnprof
         template <int I>
         void stub(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
+            ++g_total[I];
             if (ctx->pc != g_addr[I])
             {
                 ++g_acc[I].wrongPc;
@@ -259,6 +269,8 @@ namespace p3fes_native_fnprof
             }
         }
     }
+
+    uint32_t instrStamp() { return now().ins; }
 
     bool install(PS2Runtime &runtime)
     {

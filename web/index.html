@@ -47,7 +47,12 @@
 
   <section id="options" class="card" hidden>
     <h2 data-i18n="step2">2. Options</h2>
-    <label class="check"><input id="allMovies" type="checkbox" checked><span data-i18n="allMovies">Convert all movies (slow, ~30-60 min)</span></label>
+    <fieldset class="modes">
+      <legend data-i18n="movieModeLabel">Movies</legend>
+      <label class="check"><input type="radio" name="movieMode" value="all" checked><span id="modeAllText" data-i18n="modeAll"></span></label>
+      <label class="check"><input type="radio" name="movieMode" value="early"><span id="modeEarlyText"></span></label>
+      <label class="check"><input type="radio" name="movieMode" value="none"><span data-i18n="modeNone"></span></label>
+    </fieldset>
     <p id="moviesHelp" class="hint"></p>
     <p id="moviesMissing" class="warn" hidden data-i18n="moviesMissing"></p>
   </section>
@@ -60,12 +65,18 @@
     </div>
   </section>
 
+  <section id="noticeBox" class="card muted" hidden>
+    <ul id="notices" class="warn"></ul>
+  </section>
+
   <section id="progress" class="card" hidden aria-live="polite">
     <ol id="stepList" class="steps"></ol>
     <div class="barwrap"><div id="bar" class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100"><span id="barFill"></span></div></div>
     <div class="stats"><span id="stepText"></span><span id="detailText"></span></div>
     <div class="stats"><span id="speedText"></span><span id="etaText"></span></div>
-    <div class="row"><button id="cancelBtn" type="button" data-i18n="cancel">Cancel</button></div>
+    <p id="sideText" class="hint"></p>
+    <p id="stallNote" class="warn" role="status" hidden></p>
+    <div class="row"><button id="cancelBtn" type="button" data-i18n="cancel">Cancel</button><button id="skipMoviesBtn" type="button" data-i18n="skipMovies" hidden>Skip movie conversion</button></div>
     <details id="logBox"><summary data-i18n="log">Technical log</summary><pre id="log"></pre></details>
   </section>
 
@@ -73,6 +84,7 @@
     <h2 data-i18n="doneTitle">Done. Now put it on your Vita.</h2>
     <p id="doneSummary"></p>
     <p id="doneSkipped" class="warn" hidden></p>
+    <p id="doneModified" class="warn" hidden></p>
     <ol class="instructions">
       <li data-i18n="inst1"></li>
       <li data-i18n="inst2"></li>

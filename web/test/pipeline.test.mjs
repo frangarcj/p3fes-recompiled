@@ -101,6 +101,7 @@ test('folder and ISO inputs produce the same package', { skip, timeout: 600000 }
     for (const c of ['BGM', 'BTL', 'DATA']) assert.equal(sha(path.join(root('folder'), c + '.CVM')), sha(path.join(folder, c + '.CVM')));
     const manifest = JSON.parse(fs.readFileSync(path.join(root('folder'), 'p3fes-assets.json'), 'utf8'));
     assert.equal(manifest.source.slus_21621_sha1, '3929cd7c02be944f25ec6b924e5f1eab9bc5e9cb');
+    assert.equal(manifest.source.slus_21621_status, 'original');
     assert.equal(manifest.bgm.tracks.length, 3);
     assert.deepEqual([...manifest.movies.converted].sort(), ['GAME_START', 'P3CT001_01', 'P3CTOP']);
     assert.equal(manifest.movies.all, false);
@@ -124,9 +125,12 @@ test('errors: wrong executable, missing CVM, cancel, no movie module', { skip, t
   const dir = tmpDir('p3fes-pipe-err-');
   try {
     const { folder } = await buildFakeDisc(dir, { withIso: false });
-    // wrong ELF
-    fs.appendFileSync(path.join(folder, 'SLUS_216.21'), 'x');
+    // wrong ELF (not an ELF of this game at all)
+    fs.writeFileSync(path.join(folder, 'SLUS_216.21'), crypto.randomBytes(20000));
     await assert.rejects(async () => { const d = await openFolderDisc(await folderItems(folder), 'disc'); await run(d, path.join(dir, 'bad.zip')); }, (e) => e instanceof DiscError && e.code === 'bad-elf');
+    // patched code: rejected with its own code
+    { const b = fs.readFileSync(path.join(gameMac, 'SLUS_216.21')); b[0x200010 - 0x100000 + 0x80] ^= 1; fs.writeFileSync(path.join(folder, 'SLUS_216.21'), b); }
+    await assert.rejects(async () => { const d = await openFolderDisc(await folderItems(folder), 'disc'); await run(d, path.join(dir, 'bad2.zip')); }, (e) => e instanceof DiscError && e.code === 'code-modified');
     fs.copyFileSync(path.join(gameMac, 'SLUS_216.21'), path.join(folder, 'SLUS_216.21'));
     // missing CVM
     fs.rmSync(path.join(folder, 'BTL.CVM'));
@@ -146,6 +150,35 @@ test('errors: wrong executable, missing CVM, cancel, no movie module', { skip, t
     const r2 = await run(disc, path.join(dir, 'flaky.zip'), { movies: flaky });
     assert.deepEqual(r2.summary.movies.failed, ['P3CTOP']);
     assert.ok(r2.summary.movies.converted.includes('GAME_START'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('translated executable (data differs, code identical): accepted, copied as it is, recorded in the manifest', { skip, timeout: 600000 }, async () => {
+  const dir = tmpDir('p3fes-pipe-mod-');
+  try {
+    const { folder } = await buildFakeDisc(dir, { withIso: false });
+    const b = fs.readFileSync(path.join(gameMac, 'SLUS_216.21'));
+    b.write('TRANSLATED', 0x5cdb80 - 0x100000 + 0x80, 'latin1'); // text area
+    fs.writeFileSync(path.join(folder, 'SLUS_216.21'), b);
+    // a rebuilt DATA.CVM of another size: nothing may depend on the original sizes
+    fs.appendFileSync(path.join(folder, 'DATA.CVM'), Buffer.alloc(3 * 2048 + 5, 7));
+    const disc = await openFolderDisc(await folderItems(folder), 'disc');
+    const events = [];
+    const zip = path.join(dir, 'mod.zip');
+    const summary = await buildPackage({ disc, movieMode: 'early', movies: stubMovies, sink: Writable.toWeb(fs.createWriteStream(zip)), onEvent: (e) => events.push(e), onLog: () => {} });
+    assert.equal(summary.elf.status, 'data-modified');
+    assert.ok(events.some((e) => e.type === 'elf' && e.status === 'data-modified'));
+    const dest = path.join(dir, 'out');
+    extract(zip, dest);
+    const root = path.join(dest, 'data/p3fes');
+    assert.ok(fs.readFileSync(path.join(root, 'SLUS_216.21')).equals(b), 'the executable is copied byte for byte');
+    assert.equal(fs.statSync(path.join(root, 'DATA.CVM')).size, fs.statSync(path.join(folder, 'DATA.CVM')).size);
+    const manifest = JSON.parse(fs.readFileSync(path.join(root, 'p3fes-assets.json'), 'utf8'));
+    assert.equal(manifest.source.slus_21621_status, 'data-modified');
+    assert.equal(manifest.source.slus_21621_sha1, crypto.createHash('sha1').update(b).digest('hex'));
+    assert.equal(manifest.source.slus_21621_code_sha1, '7a05a1b207791f1f5a76b67ac7efa99ae1898539');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

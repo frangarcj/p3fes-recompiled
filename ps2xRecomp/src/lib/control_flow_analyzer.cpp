@@ -105,6 +105,10 @@ namespace ps2recomp
 
         auto queueResumeEntryTarget = [&](uint32_t resumeAddr)
         {
+            if (eeStackCode())
+            {
+                return;
+            }
             if (resumeAddr >= function.start && resumeAddr < function.end &&
                 instructionAddresses.contains(resumeAddr))
             {
@@ -126,6 +130,11 @@ namespace ps2recomp
         for (const auto &inst : instructions)
         {
             instructionAddresses.insert(inst.address);
+            result.instructionsEnd = std::max(result.instructionsEnd, inst.address + 4u);
+            if (inst.hasDelaySlot)
+            {
+                result.delaySlots.insert(inst.address + 4u);
+            }
             if (inst.opcode == OPCODE_SPECIAL &&
                 ((inst.function == SPECIAL_JR && inst.rs != 31) ||
                  inst.function == SPECIAL_JALR))

@@ -18,4 +18,6 @@ class PS2Runtime;
 namespace p3fes_native_fnprof
 {
     bool install(PS2Runtime &runtime);
+    // The game thread's instruction counter (Vita PMU, needs PS2X_VITA_PMU=1/2) or a nanosecond clock elsewhere; wraps at 2^32.
+    uint32_t instrStamp();
 }

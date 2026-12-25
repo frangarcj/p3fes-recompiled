@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ps2_runtime.h"
+#include "runtime/ee_transfer.h"
 
 #include <array>
 #include <atomic>
@@ -15,12 +16,6 @@
 #include <unordered_map>
 #include <variant>
 #include <vector>
-
-// This exception is the EE equivalent of a longjmp to the dispatcher.  It is
-// not an error and must only be caught at EeScheduler::run().
-struct EeDispatcherTransfer final
-{
-};
 
 enum class EeThreadStatus : uint8_t
 {
@@ -449,6 +444,7 @@ private:
     std::deque<GuestInvocation> m_pendingInvocations;
     uint64_t m_eventSequence = 0;
     uint64_t m_invocationSequence = 0;
+    bool m_sceneForward = false;
     uint64_t m_vsyncTick = 0;
     uint32_t m_vsyncFlagAddress = 0;
     uint32_t m_vsyncTickAddress = 0;

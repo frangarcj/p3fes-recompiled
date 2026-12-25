@@ -1,3 +1,4 @@
+#include "../Kernel/ee_fibers.h"
 #include "p3fes_native_frame_cuts.h"
 #include "p3fes_native_dialogue.h"
 #include "p3fes_native_ui.h"
@@ -17,6 +18,9 @@
 #include <map>
 #include <utility>
 #include <vector>
+
+extern "C" int ps2x_cri_dtx_answer_empty(uint32_t eeBuffer); // ps2xIOP/src/modules/cri_dtx.cpp
+extern "C" int ps2x_cri_dtx_min_queued_ms(void);               // same file
 
 // All addresses below were re-derived from the generated disassembly in
 // ps2xRuntime/src/runner (the comments name the instruction addresses).
@@ -931,6 +935,7 @@ namespace p3fes_native_frame_cuts
         // through runs the guest function to completion on the caller's context (the drawer itself never suspends).
         void uiRenderStateSink(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t state, uint32_t value)
         {
+            ee_fibers::Atomic atomicGuestCall;
             constexpr uint32_t kSentinel = 0xFFFFFFFCu;
             const bool probe = p3fes_native_ui::g_prof.mode != 0;
             const uint32_t begin = probe ? p3fes_native_ui::stamp() : 0u;
@@ -1221,6 +1226,43 @@ namespace p3fes_native_frame_cuts
 
         constexpr uint32_t kDtxValvePeriod = 32u;
         uint32_t g_dtxSkipRun = 0u;
+        // ---- ADXT server tick skipping while a stream plays (P3FES_CUT_ADXT_SKIP=n) --------------
+        // With an ADX stream playing the server tick is never idle: the lobby's looping 24 kHz ambience costs ~0.5 M
+        // instructions per tick (ADXT/SJD decode, RNA/DTX exchanges, the ADXM lock pairs). The decoder keeps the SPU2
+        // queue ~0.25 s ahead (6400 frames measured, 7200 with every tick), and a tick that was skipped is made up by the
+        // next one (a run with every other tick skipped holds 6400). So a tick is skipped, at most n in a row, while
+        //   * every allocated ADXT object that is not idle is in state 3 (playing: no start / stop / error work), and
+        //   * every playing renderer has at least kAdxSkipMarginMs * (skips so far + 1) of audio queued in the SPU2
+        //     (ps2x_cri_dtx_min_queued_ms), and at least one does (otherwise the tick may be starting the stream).
+        // Anything else runs the tick. P3FES_CUT_ADXT_SKIP=n (default 1: every other tick; 0 = off, max 4).
+        constexpr int32_t kAdxSkipMarginMs = 80;
+        constexpr uint32_t kAdxSkipDefault = 1u;
+        uint32_t g_adxSkipMax = 0u;
+        uint32_t g_adxSkipRun = 0u;
+        uint64_t g_adxHalfSkipped = 0u;
+
+        bool adxtSkipAllowed(const uint8_t *rdram)
+        {
+            if (g_adxSkipRun >= g_adxSkipMax)
+                return false;
+            bool anyPlaying = false;
+            for (uint32_t i = 0u; i < 16u; ++i)
+            {
+                const uint32_t o = kAdxtBase + kAdxtStride * i;
+                if (r8(rdram, o) != 1u)
+                    continue;
+                const int8_t state = static_cast<int8_t>(r8(rdram, o + 1u));
+                if (state == 0 || state == 5 || state == 6)
+                    continue;
+                if (state != 3)
+                    return false;
+                anyPlaying = true;
+            }
+            if (!anyPlaying)
+                return false;
+            const int32_t queued = ps2x_cri_dtx_min_queued_ms();
+            return queued >= kAdxSkipMarginMs * static_cast<int32_t>(g_adxSkipRun + 1u);
+        }
         bool g_lastAdxtLive = false;
 
         AdxBusy adxServerBusy(const uint8_t *rdram, uint32_t &dtxAllocated)
@@ -1341,6 +1383,7 @@ namespace p3fes_native_frame_cuts
         bool adxRunOriginalToReturnWith(GuestFunction original, uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime,
                                         uint32_t entryRa)
         {
+            ee_fibers::Atomic atomicGuestCall;
             original(rdram, ctx, runtime);
             for (uint32_t steps = 0u; ctx->pc != entryRa; ++steps)
             {
@@ -1443,8 +1486,73 @@ namespace p3fes_native_frame_cuts
                     {
                         ++printed;
                         std::fprintf(stderr, "[p3fes-cuts] adxt state obj=%u %d->%d (tick %u)\n", i, last[i], now, tick);
+                        // P3FES_ADX_DIAG=2: dump the ADXT object, its stream (obj+8) and the SJD (obj+4) at every change,
+                        // to see why a stream ends (voice investigation).
+                        static const bool dumpObjects = [] { const char *v = std::getenv("P3FES_ADX_DIAG"); return v && v[0] == '2'; }();
+                        if (dumpObjects && now >= 1)
+                        {
+                            const auto dump = [&](const char *what, uint32_t base, uint32_t bytes) {
+                                if (base == 0u || base + bytes > PS2_RAM_SIZE)
+                                    return;
+                                std::fprintf(stderr, "[adx-diag] obj=%u %s @%08X:", i, what, base);
+                                for (uint32_t w = 0u; w < bytes; w += 4u)
+                                    std::fprintf(stderr, "%s%08X", (w % 32u) == 0u ? "\n   " : " ", r32(rdram, base + w));
+                                std::fprintf(stderr, "\n");
+                            };
+                            dump("adxt", o, kAdxtStride);
+                            dump("stm", r32(rdram, o + 8u), 0x80u);
+                            dump("sjd", r32(rdram, o + 4u), 0x80u);
+                            {
+                                const uint32_t sjd = r32(rdram, o + 4u);
+                                if (sjd != 0u && sjd + 0x14u <= PS2_RAM_SIZE)
+                                {
+                                    for (uint32_t k = 0u; k < 3u; ++k)
+                                    {
+                                        const uint32_t sj = r32(rdram, sjd + 8u + 4u * k);
+                                        dump("sjd-sj", sj, 0x40u);
+                                        const uint32_t inner = sj ? r32(rdram, sj + 4u) : 0u;
+                                        dump("sj-inner", inner, 0x40u);
+                                    }
+                                }
+                            }
+                        }
                     }
                     last[i] = now;
+                    // P3FES_ADX_DIAG=3: also a short line for every object in state 2 every 8 ticks (progress of a stream)
+                    static const bool progress = [] { const char *v = std::getenv("P3FES_ADX_DIAG"); return v && v[0] == '3'; }();
+                    if (progress && now == 2 && (tick % 8u) == 0u && printed < 400u)
+                    {
+                        ++printed;
+                        const uint32_t stm = r32(rdram, o + 8u), sjd = r32(rdram, o + 4u);
+                        const uint32_t sjl = sjd ? r32(rdram, sjd + 0x0Cu) : 0u;
+                        if (i == 1u && tick % 64u == 0u)
+                        {
+                            // the 16 SJX slots (0x14 bytes each, at 0x7B1AD0) and the first DTX objects
+                            std::fprintf(stderr, "[adx-diag] sjx slots @7B1AD0:");
+                            for (uint32_t w = 0u; w < 0x140u; w += 4u)
+                                std::fprintf(stderr, "%s%08X", (w % 20u) == 0u ? "\n   " : " ", r32(rdram, 0x7B1AD0u + w));
+                            for (uint32_t k = 0u; k < 4u; ++k)
+                            {
+                                const uint32_t lo = r32(rdram, 0x7B1AD0u + 0x14u * (k + 2u) + 4u);
+                                std::fprintf(stderr, "\n[adx-diag] sjx local #%u @%08X:", k + 2u, lo);
+                                for (uint32_t w = 0u; w < 0x60u && lo != 0u && lo + w + 4u <= PS2_RAM_SIZE; w += 4u)
+                                    std::fprintf(stderr, "%s%08X", (w % 32u) == 0u ? "\n   " : " ", r32(rdram, lo + w));
+                            }
+                            std::fprintf(stderr, "\n[adx-diag] dtx slots @7A1160:");
+                            for (uint32_t w = 0u; w < 0x88u; w += 4u)
+                                std::fprintf(stderr, "%s%08X", (w % 0x44u) == 0u ? "\n   " : " ", r32(rdram, 0x7A1160u + w));
+                            std::fprintf(stderr, "\n");
+                        }
+                        std::fprintf(stderr,
+                                     "[adx-diag] tick %u obj=%u stm[stat=%u sct=%u/%u] sjd[%08X %08X %08X %08X] outL[%08X %08X %08X %08X %08X %08X]\n",
+                                     tick, i, stm ? r8(rdram, stm + 1u) : 99u, stm ? r32(rdram, stm + 0x24u) : 0u,
+                                     stm ? r32(rdram, stm + 0x10u) : 0u, sjd ? r32(rdram, sjd + 0x14u) : 0u,
+                                     sjd ? r32(rdram, sjd + 0x18u) : 0u, sjd ? r32(rdram, sjd + 0x38u) : 0u,
+                                     sjd ? r32(rdram, sjd + 0x3Cu) : 0u, sjl ? r32(rdram, sjl + 0x0Cu) : 0u,
+                                     sjl ? r32(rdram, sjl + 0x10u) : 0u, sjl ? r32(rdram, sjl + 0x14u) : 0u,
+                                     sjl ? r32(rdram, sjl + 0x18u) : 0u, sjl ? r32(rdram, sjl + 0x1Cu) : 0u,
+                                     sjl ? r32(rdram, sjl + 0x20u) : 0u);
+                    }
                 }
             }
             const AdxBusy busy = adxServerBusy(rdram, dtxAllocated);
@@ -1628,7 +1736,128 @@ namespace p3fes_native_frame_cuts
             case AdxBusy::Sjd: ++g_counters.adxMissSjd; break;
             default: ++g_counters.adxMissDtx; break;
             }
+            if (g_adxSkipMax != 0u && busy == AdxBusy::Adxt && adxtSkipAllowed(rdram))
+            {
+                ++g_adxHalfSkipped;
+                ++g_adxSkipRun;
+                returnToCaller(ctx);
+                return;
+            }
+            g_adxSkipRun = 0u;
             g_adxOriginal(rdram, ctx, runtime);
+        }
+
+
+        // ---- DTX_ExecHndl round gate (0x559938) ---------------------------------------------
+        //
+        // While an ADX stream plays, the server tick above is never idle, yet most of its DTX exchanges are: the
+        // tick runs 8 rounds (2 channels x 4, measured in the school lobby with a looping ambience), each a full
+        // ping-pong through sceSifSetDma and the HLE, ~25-45 k instructions, and nearly all of them move nothing.
+        // A round is skipped when dtxExchangeEmpty() holds (the reply waiting in the EE buffer has no entries, the
+        // block the send callback would build has none) AND the HLE confirms that an empty block would be answered
+        // with an empty block and no other effect (ps2x_cri_dtx_answer_empty: RNA channel always; SJX channel
+        // unless it owes PCM space back or holds announced chunks). Such a round changes guest memory only by the
+        // counters adxVerifyIgnored() lists; the serial counter 0x7A1158 is advanced here as the round would.
+        // Every kDtxRoundValve-th skip per channel runs the original anyway.
+        // Switch: P3FES_CUT_DTX_ROUND=0 (off) | verify (run the original, compare the tracked ranges); default on.
+        constexpr uint32_t kDtxExecHndl = 0x00559938u;
+        constexpr uint32_t kDtxRoundValve = 256u;
+        GuestFunction g_dtxRoundOriginal = nullptr;
+        Mode g_dtxRoundMode = Mode::Off;
+        uint64_t g_dtxRoundSkip = 0u, g_dtxRoundRun = 0u, g_dtxRoundValveRuns = 0u, g_dtxRoundHleBusy = 0u;
+        uint64_t g_dtxRoundVerifyOk = 0u, g_dtxRoundVerifyBad = 0u, g_dtxRoundVerifyUnwound = 0u, g_dtxRoundVerifyRace = 0u;
+        uint32_t g_dtxRoundSkipRun[16] = {};
+
+        void dtxRoundHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            if (!ctx || g_dtxRoundMode == Mode::Off || ctx->pc != kDtxExecHndl)
+            {
+                g_dtxRoundOriginal(rdram, ctx, runtime);
+                return;
+            }
+            const uint32_t o = getRegU32(ctx, 4);
+            const uint32_t index = (o - kDtxBase) / kDtxStride;
+            bool skip = false;
+            if (o >= kDtxBase && (o - kDtxBase) % kDtxStride == 0u && index < 16u && r8(rdram, o) == 1u &&
+                dtxExchangeEmpty(rdram, o))
+            {
+                if (ps2x_cri_dtx_answer_empty(r32(rdram, o + 0xCu)) != 0)
+                    skip = true;
+                else
+                    ++g_dtxRoundHleBusy;
+            }
+            if (skip && ++g_dtxRoundSkipRun[index] >= kDtxRoundValve)
+            {
+                g_dtxRoundSkipRun[index] = 0u;
+                ++g_dtxRoundValveRuns;
+                skip = false;
+            }
+            if (!skip)
+            {
+                ++g_dtxRoundRun;
+                g_dtxRoundOriginal(rdram, ctx, runtime);
+                return;
+            }
+            if (g_dtxRoundMode == Mode::Verify)
+            {
+                static std::vector<uint8_t> before, after;
+                const uint32_t entryRa = getRegU32(ctx, 31);
+                adxSnapshot(rdram, before);
+                const uint32_t counter = r32(rdram, kDtxCounter);
+                const bool completed = adxRunOriginalToReturnWith(g_dtxRoundOriginal, rdram, ctx, runtime, entryRa);
+                adxSnapshot(rdram, after);
+                if (!completed)
+                {
+                    ++g_dtxRoundVerifyUnwound;
+                    return;
+                }
+                uint32_t mismatches = r32(rdram, kDtxCounter) != counter + 1u ? 1u : 0u;
+                // The SPU2 keeps consuming PCM while the original runs, so its HLE may owe space by then although it
+                // owed none a moment earlier (the skipped round would have left that for the next round): a reply with
+                // entries in the channel's own EE buffer is counted as a race, anything else is a mismatch.
+                const uint32_t bufBase = r32(rdram, o + 0xCu);
+                bool bufferDiff = false;
+                size_t off = 0u;
+                for (const AdxRange &range : kAdxRanges)
+                {
+                    for (uint32_t i = 0u; i + 4u <= range.size; i += 4u)
+                    {
+                        uint32_t b, a;
+                        std::memcpy(&b, before.data() + off + i, 4u);
+                        std::memcpy(&a, after.data() + off + i, 4u);
+                        if (a == b || adxVerifyIgnored(range.base + i))
+                            continue;
+                        if (range.base + i >= bufBase && range.base + i < bufBase + 0x880u)
+                        {
+                            bufferDiff = true;
+                            continue;
+                        }
+                        ++mismatches;
+                        static uint32_t printed = 0u;
+                        if (printed++ < 12u)
+                            std::fprintf(stderr, "[p3fes-cuts] dtx-round verify mismatch @0x%08X old=0x%08X new=0x%08X (obj %08X)\n",
+                                         range.base + i, b, a, o);
+                    }
+                    off += range.size;
+                }
+                if (r8(rdram, o + 1u) != 1u)
+                    ++mismatches;
+                if (bufferDiff)
+                {
+                    if (r32(rdram, bufBase) != 0u)
+                        ++g_dtxRoundVerifyRace;
+                    else
+                        ++mismatches;
+                }
+                if (mismatches)
+                    ++g_dtxRoundVerifyBad;
+                else
+                    ++g_dtxRoundVerifyOk;
+                return;
+            }
+            ++g_dtxRoundSkip;
+            w32(rdram, kDtxCounter, r32(rdram, kDtxCounter) + 1u);
+            returnToCaller(ctx);
         }
 
         // ---- 2b. CRI server classes 2 and 4 (SVM_ExecSvrFunc 0x565260) and the vblank thread wake-up -----
@@ -3000,7 +3229,10 @@ namespace p3fes_native_frame_cuts
         {
             // All or nothing: without every invalidator the remembered count could go stale.
             bool installed = installMcInvalidators(runtime, std::make_index_sequence<kMcInvalidatorCount>{});
-            installed = installed && installOne(runtime, kMcFreeClustReturn, &mcReturnHook, g_mcReturnOriginal) &&
+#if !defined(PS2X_EE_STACK_CODE) // there the counting function always comes back to mcFreeClustSizeHook
+            installed = installed && installOne(runtime, kMcFreeClustReturn, &mcReturnHook, g_mcReturnOriginal);
+#endif
+            installed = installed &&
                         installOne(runtime, kMcFreeClustSize, &mcFreeClustSizeHook, g_mcFreeOriginal);
             std::fprintf(stderr, "[p3fes-native] memory-card free-space memo hook=%u\n", installed ? 1u : 0u);
             any |= installed;
@@ -3011,12 +3243,30 @@ namespace p3fes_native_frame_cuts
 
         if (const char *term = std::getenv("P3FES_CUT_ADXT_TERM"); term && *term == '0')
             g_adxtTermNoop = false;
+        {
+            const char *skip = std::getenv("P3FES_CUT_ADXT_SKIP");
+            g_adxSkipMax = skip && *skip ? static_cast<uint32_t>(std::max(0, std::min(std::atoi(skip), 4))) : kAdxSkipDefault;
+        }
         const Mode adxMode = readMode("P3FES_CUT_ADXT_IDLE", true);
         const bool adx = adxMode != Mode::Off && installOne(runtime, kAdxtExecServer, &adxServerHook, g_adxOriginal);
         g_adxMode = adx ? adxMode : Mode::Off;
         std::fprintf(stderr, "[p3fes-native] cut ADXT idle gate hook=%u mode=%s\n", adx ? 1u : 0u,
                      g_adxMode == Mode::Verify ? "verify" : (g_adxMode == Mode::On ? "on" : "off"));
         any |= adx;
+
+        {
+            const char *value = std::getenv("P3FES_CUT_DTX_ROUND");
+            Mode mode = Mode::On;
+            if (value && *value && value[0] == '0' && value[1] == '\0')
+                mode = Mode::Off;
+            else if (value && std::strcmp(value, "verify") == 0)
+                mode = Mode::Verify;
+            const bool ok = mode != Mode::Off && g_adxMode != Mode::Off && installOne(runtime, kDtxExecHndl, &dtxRoundHook, g_dtxRoundOriginal);
+            g_dtxRoundMode = ok ? mode : Mode::Off;
+            std::fprintf(stderr, "[p3fes-native] cut DTX round gate hook=%u mode=%s\n", ok ? 1u : 0u,
+                         g_dtxRoundMode == Mode::Verify ? "verify" : (g_dtxRoundMode == Mode::On ? "on" : "off"));
+            any |= ok;
+        }
 
         {
             Mode criMode = readMode("P3FES_CUT_CRI_IDLE", true);
@@ -3194,6 +3444,15 @@ namespace p3fes_native_frame_cuts
                          static_cast<unsigned long long>(k.wakeMissState[1]), static_cast<unsigned long long>(k.wakeVerifyOk[1]),
                          static_cast<unsigned long long>(k.wakeVerifyBad[1]));
         }
+        if (g_adxSkipMax != 0u)
+            std::fprintf(stderr, "[p3fes-cuts] adxt tick skip (max %u in a row) skipped ticks=%llu\n", g_adxSkipMax,
+                         static_cast<unsigned long long>(g_adxHalfSkipped));
+        if (g_dtxRoundMode != Mode::Off)
+            std::fprintf(stderr, "[p3fes-cuts] dtx-round skip=%llu run=%llu valve=%llu hle-busy=%llu verify ok=%llu bad=%llu race=%llu unwound=%llu\n",
+                         static_cast<unsigned long long>(g_dtxRoundSkip), static_cast<unsigned long long>(g_dtxRoundRun),
+                         static_cast<unsigned long long>(g_dtxRoundValveRuns), static_cast<unsigned long long>(g_dtxRoundHleBusy),
+                         static_cast<unsigned long long>(g_dtxRoundVerifyOk), static_cast<unsigned long long>(g_dtxRoundVerifyBad), static_cast<unsigned long long>(g_dtxRoundVerifyRace),
+                         static_cast<unsigned long long>(g_dtxRoundVerifyUnwound));
         std::fprintf(stderr,
                      "[p3fes-cuts] adx hit=%llu valve=%llu miss=%llu (guard=%llu adxt=%llu[live=%llu act=%llu] rna=%llu dtr=%llu sjd=%llu dtx=%llu) adx-verify ok=%llu bad=%llu unwound=%llu adxt-verify ok=%llu bad=%llu unwound=%llu term-hit=%llu "
                      "alloc hit=%llu fall=%llu free hit=%llu fall=%llu calloc hit=%llu fall=%llu verify ok=%llu bad=%llu "

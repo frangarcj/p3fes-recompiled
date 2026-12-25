@@ -1,5 +1,6 @@
 #include "ps2recomp/Emitters/function_table_emitter.h"
 #include "ps2recomp/code_generator.h"
+#include "ps2recomp/control_flow_utils.h"
 #include "ps2recomp/ps2_recompiler.h"
 #include "ps2recomp/recompiler_reporter.h"
 #include "ps2recomp/types.h"
@@ -143,6 +144,10 @@ namespace ps2recomp
             tableBase = entries.front().first & ~3u;
             tableEnd = (entries.back().first + 4u + 3u) & ~3u;
             slotCount = (tableEnd - tableBase) >> 2;
+        }
+        if (eeStackCode() && tableBase != cg.functionTableBase())
+        {
+            throw std::runtime_error("The generated calls use another function table base");
         }
 
         std::stringstream ss;
