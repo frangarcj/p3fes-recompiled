@@ -2,6 +2,7 @@
 
 #include "ps2_runtime.h"
 
+#include <cstddef>
 #include <cstdint>
 
 // A host stack for each guest context (PS2X_EE_FIBERS=1).
@@ -24,6 +25,10 @@ namespace ee_fibers
 #else
     inline constexpr bool kStackCode = false;
 #endif
+
+    // Vita: size of the executor thread's stack. The guest stacks are parts of it (see hostThreadStackPart): 24 of 256 KB
+    // each, and the thread's own.
+    inline constexpr size_t kExecutorStackBytes = 24u * 256u * 1024u + 576u * 1024u;
 
     // Executor side. Runs `function` on a fiber, or goes on with the parked one of this context. Comes back when the
     // guest parks (true) or its host stack is empty (false). Exceptions other than EeDispatcherTransfer pass through.

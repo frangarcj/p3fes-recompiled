@@ -24,6 +24,11 @@
 #endif
 
 #include <utility>
+#include <functional>
+#include <system_error>
+#if defined(PLATFORM_VITA)
+#include <pthread.h>
+#endif
 #include <unordered_set>
 #include <iostream>
 #include <stdexcept>
@@ -631,7 +636,7 @@ PS2Runtime::PS2Runtime()
 {
     m_iopHost = std::make_unique<PS2IopHostAdapter>(*this);
     m_iopSubsystem = std::make_unique<ps2x::iop::IopSubsystem>(*m_iopHost);
-    // PS2X_IOP_THREAD=1: the IOP runs on its own thread (ps2_iop_host.cpp); otherwise this stays inert.
+    // The IOP on its own thread: default on the Vita, PS2X_IOP_THREAD=0/1 elsewhere (ps2_iop_host.cpp).
     m_iopHost->configureIopThread([this](uint64_t eeCycles)
                                   { m_iopSubsystem->runEeCycles(eeCycles); });
 
@@ -3400,6 +3405,49 @@ void PS2Runtime::HandleIntegerOverflow(R5900Context *ctx)
     raiseCop0Exception(ctx, EXCEPTION_INTEGER_OVERFLOW);
 }
 
+namespace
+{
+#if defined(PLATFORM_VITA) && defined(PS2X_EE_STACK_CODE)
+    // std::thread with a stack of ee_fibers::kExecutorStackBytes: the guest stacks live in it.
+    class ExecutorThread
+    {
+    public:
+        explicit ExecutorThread(std::function<void()> body) : m_body(std::move(body))
+        {
+            pthread_attr_t attributes;
+            pthread_attr_init(&attributes);
+            pthread_attr_setstacksize(&attributes, ee_fibers::kExecutorStackBytes);
+            const int result = pthread_create(&m_thread, &attributes, [](void *self) -> void * {
+                static_cast<ExecutorThread *>(self)->m_body();
+                return nullptr;
+            }, this);
+            pthread_attr_destroy(&attributes);
+            m_joinable = result == 0;
+            if (!m_joinable)
+                throw std::system_error(result, std::generic_category(), "game thread");
+        }
+        ~ExecutorThread()
+        {
+            if (m_joinable)
+                std::terminate();
+        }
+        [[nodiscard]] bool joinable() const { return m_joinable; }
+        void join()
+        {
+            pthread_join(m_thread, nullptr);
+            m_joinable = false;
+        }
+
+    private:
+        std::function<void()> m_body;
+        pthread_t m_thread{};
+        bool m_joinable = false;
+    };
+#else
+    using ExecutorThread = std::thread;
+#endif
+}
+
 void PS2Runtime::run()
 {
 #if defined(PS2X_P3FES_FRAME_TRACE)
@@ -3423,7 +3471,7 @@ void PS2Runtime::run()
 
     std::atomic<bool> gameThreadFinished{false};
 
-    std::thread gameThread([&]()
+    ExecutorThread gameThread([&]()
                            {
         ThreadNaming::SetCurrentThreadName("GameThread");
 #if defined(PLATFORM_VITA)

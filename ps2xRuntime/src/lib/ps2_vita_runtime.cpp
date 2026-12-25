@@ -1,10 +1,14 @@
 #if defined(PLATFORM_VITA)
 
 #include <cstdarg>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <thread>
+#include <malloc.h>
+#include <psp2/kernel/modulemgr.h>
+#include <psp2/kernel/sysmem.h>
 #include <psp2/kernel/threadmgr.h>
 
 // Vita launchers do not supply a shell environment. Read the same runtime
@@ -104,6 +108,57 @@ extern "C" unsigned int _pthread_stack_default_user = 256u * 1024u;
 // ABI and make the stock path a no-op rather than leaving an unresolved symbol.
 extern "C" void ps2x_vita_heap_tick(double, size_t)
 {
+}
+
+// Every abort() of the program comes here first (-Wl,--wrap=abort), those of the C and C++ libraries as well. The log is
+// buffered and abort() does not flush it, so a console that went back to its home screen left no trace of the reason.
+// The addresses are the ones of the ELF file (addr2line -Cfe ps2EntryRunner), whatever address the console loaded it at.
+extern "C" void __real_abort(void) __attribute__((noreturn));
+extern "C" __attribute__((noreturn, used)) void __wrap_abort(void)
+{
+    static volatile int entered = 0;
+    if (__atomic_exchange_n(&entered, 1, __ATOMIC_SEQ_CST) == 0)
+    {
+        uint32_t here = 0u;
+        const uint32_t *stack = reinterpret_cast<const uint32_t *>(reinterpret_cast<uintptr_t>(&here) & ~uintptr_t{3});
+        SceKernelThreadInfo thread{};
+        thread.size = sizeof(thread);
+        const bool named = sceKernelGetThreadInfo(sceKernelGetThreadId(), &thread) >= 0;
+        const struct mallinfo heap = mallinfo();
+        std::fprintf(stderr, "[abort] thread=\"%s\" heap used=%u KB of %u KB, called from:", named ? thread.name : "?",
+                     static_cast<unsigned>(heap.uordblks) / 1024u, _newlib_heap_size_user / 1024u);
+        SceKernelModuleInfo module{};
+        module.size = sizeof(module);
+        const SceUID id = sceKernelGetModuleIdByAddr(reinterpret_cast<void *>(&__wrap_abort));
+        uintptr_t code = 0u, codeSize = 0u, stackEnd = 0u;
+        if (id >= 0 && sceKernelGetModuleInfo(id, &module) >= 0)
+        {
+            code = reinterpret_cast<uintptr_t>(module.segments[0].vaddr);
+            codeSize = module.segments[0].memsz;
+        }
+        // the end of the memory this stack is in: a thread's own block, or the heap for a guest context's stack
+        SceKernelMemBlockInfo block{};
+        block.size = sizeof(block);
+        if (sceKernelGetMemBlockInfoByAddr(const_cast<uint32_t *>(stack), &block) >= 0)
+            stackEnd = reinterpret_cast<uintptr_t>(block.mappedBase) + block.mappedSize;
+        unsigned printed = 0u;
+        for (unsigned i = 0u; codeSize && i < 4096u && printed < 40u && reinterpret_cast<uintptr_t>(stack + i + 1u) <= stackEnd; ++i)
+        {
+            // a Thumb return address: odd, inside the code, and behind a BL or a BLX
+            const uint32_t word = stack[i];
+            if (!(word & 1u) || word < code + 5u || word >= code + codeSize)
+                continue;
+            const uint16_t *after = reinterpret_cast<const uint16_t *>(word & ~1u);
+            if (!(((after[-2] & 0xF800u) == 0xF000u && (after[-1] & 0xC000u) == 0xC000u) || (after[-1] & 0xFF87u) == 0x4780u))
+                continue;
+            std::fprintf(stderr, " %08X", static_cast<unsigned>((word & ~1u) - code + 0x81000000u));
+            ++printed;
+        }
+        std::fprintf(stderr, "\n");
+        std::fflush(stdout);
+        std::fflush(stderr);
+    }
+    __real_abort();
 }
 
 namespace

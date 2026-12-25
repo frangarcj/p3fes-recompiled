@@ -43,7 +43,7 @@ public:
     explicit PS2IopHostAdapter(PS2Runtime &runtime);
     ~PS2IopHostAdapter() override;
 
-    // ---- the IOP on its own host thread (PS2X_IOP_THREAD=1; unset or 0: everything below is inert) ----
+    // ---- the IOP on its own host thread (PS2X_IOP_THREAD: 1 on, 0 off, unset = on for the Vita only; off = inert) ----
     //
     // The game thread (the EE executor) only counts EE cycles (postIopCycles); a worker thread runs the IOP up to the
     // posted time in short slices. Everything else that touches the IOP (RPC, SIF transfers, IOP RAM, module loads,

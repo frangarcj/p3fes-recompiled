@@ -7,18 +7,27 @@ Build: `@COMMIT@`, Vita app version `@APP_VER@`, @DATE@.
 
 ### New in this beta
 
+- **It starts again on a real Vita.** Beta 3 closed by itself about 30 seconds after launch. If you installed it,
+  update to this version.
+- **Smoother busy scenes**: the sound effects and voices are now processed on another CPU core. On our test console the
+  scene of the first Persona awakening went from 23-29 to 28-32 fps, and the battle after it holds 30.
+- **Graphics**: a wall from an earlier scene could be drawn over the protagonist in the first battle on the roof, and
+  the dark patches of the Dark Hour could show as hard-edged rectangles in widescreen. Both are fixed.
+- **Memory**: the game now frees the models of the scenes it leaves behind.
+
+Also here, first released in beta 3:
+
 - **Voices**: battle voices and other streamed sounds that were silent in beta 2 now play.
-- **Speed**: the game code goes through a new optimiser and each game thread has its own stack. In an emulator the
-  main thread does 19 to 31 % less work, depending on the scene, and the app is less than half its former size.
+- **Speed**: the game code goes through a new optimiser, and the app is less than half its former size.
 - **School**: the entrance and the main hall run faster.
 - **Movies**: when a movie has no converted version and the game decodes it itself, its sound no longer falls behind.
 
-**The optimised code has not been run on a real Vita yet**, only in the Vita3K emulator and on a computer. If this
-version crashes or runs worse for you, please report it and install beta 2 again: your saves and data stay in place.
-Make a copy of `ux0:data/p3fes/memcards/` before you update.
+This version has been run on one real Vita, in short sessions around the first awakening. If it crashes or runs worse for
+you, please report it; you can install beta 2 again and your saves and data stay in place. Make a copy of
+`ux0:data/p3fes/memcards/` before you update.
 
-A crash right after the first Persona awakening was reported in beta 2. It could not be reproduced, so it may still
-happen: if it does, please send `runtime.log`.
+A crash right after the first Persona awakening was reported in beta 2. We could not reproduce it, so it may still
+happen: if it does, please send `runtime.log`, which now records more about this kind of crash.
 
 ### Gameplay controls
 

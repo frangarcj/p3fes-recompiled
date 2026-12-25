@@ -957,6 +957,8 @@ if(PS2X_IS_VITA)
     # base than the link address and the first veneer call (memset from _start)
     # jumps into unrelated code. Position-independent veneers need no relocation.
     target_link_options(ps2EntryRunner PRIVATE "-Wl,--pic-veneer")
+    # abort() writes who called it to the log first (ps2_vita_runtime.cpp)
+    target_link_options(ps2EntryRunner PRIVATE "-Wl,--wrap=abort")
     # Diagnostic: count pthread mutex locks per thread and time a std::mutex (platform/vita/mutex_diag.cpp).
     option(PS2X_MUTEX_DIAG "Intercept pthread_mutex_lock on the Vita to count locks per thread" OFF)
     if(PS2X_MUTEX_DIAG)
