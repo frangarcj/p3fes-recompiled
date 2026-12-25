@@ -157,7 +157,12 @@ struct ScreenVertexArena
             size_t grown = capacity ? capacity * 2u : 4096u;
             while (grown < size + count) grown *= 2u;
             ScreenVertex *bigger = static_cast<ScreenVertex *>(std::realloc(data, grown * sizeof(ScreenVertex)));
-            if (!bigger) std::abort();
+            if (!bigger)
+            {
+                std::fprintf(stderr, "[p3fes-native] no memory for the 2-D draws of one frame: %u vertices, %u more wanted\n",
+                             static_cast<unsigned>(size), static_cast<unsigned>(count));
+                std::abort();
+            }
             data = bigger;
             capacity = grown;
         }
@@ -2732,6 +2737,16 @@ bool renderHostFrame(void (*overlay)())
                 // quads: a small texture magnified several times, or a render target), whose positions were
                 // projected with the widened camera: they move with the stretched picture.
                 bool worldSprite = screen->textureName.compare(0, 3, "rt.") == 0;
+                // The dark patches of the Dark Hour are pairs: an alpha-only draw leaves the shape in the destination alpha
+                // and a render target drawn on the same box is blended with it. The mask goes where the picture goes;
+                // placed apart, the part of the box without a mask showed as a hard-edged rectangle.
+                if (!worldSprite && screen->state.alphaOnlyWrite && slot + 1u < frame.draws.size() && drawLayer[slot + 1u] >= 0)
+                {
+                    const ScreenView next = screenOf(frame, frame.draws[slot + 1u]);
+                    const auto &a = drawBox[slot], &b = drawBox[slot + 1u];
+                    worldSprite = next && next->textureName.compare(0, 3, "rt.") == 0 && std::fabs(a[0] - b[0]) < 0.5f &&
+                                  std::fabs(a[1] - b[1]) < 0.5f && std::fabs(a[2] - b[2]) < 0.5f && std::fabs(a[3] - b[3]) < 0.5f;
+                }
                 if (!worldSprite && !screen->textureName.empty())
                     if (const TextureDefinition *definition = findHostTexture(screen->textureName))
                         if (definition->texture.width >= 2u && definition->texture.height >= 2u)
