@@ -13,6 +13,10 @@
 #include <utility>
 #include <vector>
 
+#if defined(PLATFORM_VITA)
+#include <psp2/kernel/threadmgr.h>
+#endif
+
 #if defined(__aarch64__) || defined(__arm__)
 #define PS2X_HAS_EE_FIBERS 1
 #else
@@ -111,7 +115,8 @@ namespace ee_fibers
         {
             void *sp = nullptr;       // while it is not running
             void *callerSp = nullptr; // of whoever resumed it, while it runs
-            std::unique_ptr<uint64_t[]> stack;
+            uint64_t *stack = nullptr;
+            std::unique_ptr<uint64_t[]> owned; // what `stack` points to, unless it is a part of the host thread's stack
             size_t words = 0u;
 
             PS2Runtime::RecompiledFunction function = nullptr;
@@ -134,12 +139,18 @@ namespace ee_fibers
             uint64_t starts = 0u, parks = 0u, unwinds = 0u, discards = 0u;
         } g_stats;
 
+#if defined(PLATFORM_VITA)
+        constexpr long kDefaultStackKb = 256; // kVitaStacks of them have to fit in kExecutorStackBytes
+#else
+        constexpr long kDefaultStackKb = 512;
+#endif
+
         size_t stackBytes()
         {
             static const size_t bytes = []
             {
                 const char *v = std::getenv("PS2X_EE_FIBER_STACK_KB");
-                const long kb = v ? std::strtol(v, nullptr, 10) : 512;
+                const long kb = v ? std::strtol(v, nullptr, 10) : kDefaultStackKb;
                 return static_cast<size_t>(kb < 64 ? 64 : (kb > 16384 ? 16384 : kb)) * 1024u;
             }();
             return bytes;
@@ -202,6 +213,37 @@ namespace ee_fibers
             }
         }
 
+#if defined(PLATFORM_VITA)
+        // The Vita kernel kills a thread that makes a system call with its stack pointer outside of the stack the kernel
+        // gave it (stop reason 0x10006 in the dump; Vita3K lets it pass). So the fibers' stacks are parts of the
+        // executor thread's own stack, which is created that large (kExecutorStackBytes): they are taken from its low
+        // end, and the thread itself keeps kHostPart at the top.
+        uint64_t *hostThreadStackPart(size_t bytes)
+        {
+            constexpr size_t kGuard = 4096u, kHostPart = 512u * 1024u;
+            static uintptr_t next = 0u, end = 0u;
+            if (next == 0u)
+            {
+                SceKernelThreadInfo info{};
+                info.size = sizeof(info);
+                const int result = sceKernelGetThreadInfo(sceKernelGetThreadId(), &info);
+                next = reinterpret_cast<uintptr_t>(info.stack) + kGuard;
+                end = reinterpret_cast<uintptr_t>(info.stack) + static_cast<uintptr_t>(info.stackSize) - kHostPart;
+                std::fprintf(stderr, "[ee-fiber] executor stack %p, %d KB (0x%X): room for %u guest stacks\n", info.stack, info.stackSize / 1024,
+                             static_cast<unsigned>(result), static_cast<unsigned>(end > next ? (end - next) / bytes : 0u));
+            }
+            if (end < next || end - next < bytes)
+            {
+                std::fprintf(stderr, "[ee-fiber] no room for guest stack number %u\n", static_cast<unsigned>(g_all.size() + 1u));
+                std::fflush(stderr);
+                std::abort();
+            }
+            auto *const stack = reinterpret_cast<uint64_t *>(next);
+            next += bytes;
+            return stack;
+        }
+#endif
+
         Fiber &acquire()
         {
             if (!g_free.empty())
@@ -213,13 +255,18 @@ namespace ee_fibers
             auto owned = std::make_unique<Fiber>();
             Fiber &fiber = *owned;
             fiber.words = stackBytes() / sizeof(uint64_t);
-            fiber.stack.reset(new uint64_t[fiber.words]);
+#if defined(PLATFORM_VITA)
+            fiber.stack = hostThreadStackPart(fiber.words * sizeof(uint64_t));
+#else
+            fiber.owned.reset(new uint64_t[fiber.words]);
+            fiber.stack = fiber.owned.get();
+#endif
             // The whole stack is painted only for the diagnostic: that touches every page.
             const size_t painted = diag() ? fiber.words : 2u;
             for (size_t i = 0u; i < painted; ++i)
                 fiber.stack[i] = kPaint;
 
-            const uintptr_t top = reinterpret_cast<uintptr_t>(fiber.stack.get() + fiber.words) & ~uintptr_t{15};
+            const uintptr_t top = reinterpret_cast<uintptr_t>(fiber.stack + fiber.words) & ~uintptr_t{15};
 #if defined(__aarch64__)
             auto *frame = reinterpret_cast<uint64_t *>(top - 160u);
             std::memset(frame, 0, 160u);
