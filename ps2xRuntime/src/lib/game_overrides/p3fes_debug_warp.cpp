@@ -79,7 +79,7 @@ namespace p3fes_debug_warp
             bool dumpSiteibi = false;                            // P3FES_WARP_SITEIBI
             bool daySet = false;                                 // P3FES_WARP_DAY=days[,time]
             uint32_t day = 0u, dayTime = 0u;
-            struct Step { bool field; uint32_t a, b, c, d; bool movie = false; };  // event: a=id b=word0 c=word6 d=word4 (part)
+            struct Step { bool field; uint32_t a, b, c, d; bool movie = false; bool battle = false; };  // event: a=id b=word0 c=word6 d=word4 (part)
             std::vector<Step> events;                            // P3FES_WARP_EVENTS=e:id[:word0],f:major:minor:entry,...: run one after the other (bare id = e:id)
             std::vector<uint32_t> findWords;                     // P3FES_WARP_FINDWORDS: print every RAM address holding one of these u32 values
             std::vector<uint32_t> dumpMem;                       // P3FES_WARP_DUMPMEM=addr,len: hex dump at P3FES_WARP_DUMP_AT seconds
@@ -541,6 +541,16 @@ namespace p3fes_debug_warp
                                 if (startMovie(rdram, getRegU32(ctx, 28), st.a))
                                     g_eventMovieWait = true, g_eventMovieSeen = false;
                             }
+                            else if (st.battle)
+                            {
+                                ++g_eventNext;
+                                g_paraArmed = true;
+                                g_paraValue = st.a;
+                                uint32_t v0 = 0u;
+                                const bool ok = callGuest(runtime->lookupFunction(kCallBattleCmd), rdram, ctx, runtime, 0u, 0u, 0u, 0u, v0);
+                                g_paraArmed = false;
+                                std::fprintf(stderr, "[p3fes-warp] step battle encounter %u (admini seq %d): %s\n", st.a, seq, ok ? "issued" : "DID NOT RETURN (unwound)");
+                            }
                             else if (st.field)
                             {
                                 const uint32_t words[7] = {st.a | (st.b << 16), st.c, 0u, 0u, 0u, 0u, 0u};
@@ -786,7 +796,7 @@ namespace p3fes_debug_warp
             g_cfg.dumpSiteibi = true;
         if (const char *v = std::getenv("P3FES_WARP_EVENTS"); v && *v)
         {
-            // tokens separated by ',': "e:ID[:W0]" (event, W0 default 0x7F) / "f:MAJOR:MINOR:ENTRY" (field) / "ID" (= e:ID)
+            // tokens separated by ',': "e:ID[:W0]" (event, W0 default 0x7F) / "f:MAJOR:MINOR:ENTRY" (field) / "m:ID" (movie) / "b:ENCOUNTER" (battle) / "ID" (= e:ID)
             std::string text(v);
             size_t pos = 0u;
             bool ok = true;
@@ -800,17 +810,19 @@ namespace p3fes_debug_warp
                 std::vector<uint32_t> nums;
                 bool field = false;
                 bool movie = false;
-                if (tok.size() > 2u && tok[1] == ':' && (tok[0] == 'e' || tok[0] == 'f' || tok[0] == 'm'))
+                bool battle = false;
+                if (tok.size() > 2u && tok[1] == ':' && (tok[0] == 'e' || tok[0] == 'f' || tok[0] == 'm' || tok[0] == 'b'))
                 {
                     field = tok[0] == 'f';
                     movie = tok[0] == 'm';
+                    battle = tok[0] == 'b';
                     tok = tok.substr(2);
                 }
                 std::vector<uint32_t> parts;
                 if (!parseList(tok.c_str(), parts)) { ok = false; break; }
-                Config::Step st{field, 0u, 0u, 0u, 1u, movie};
+                Config::Step st{field, 0u, 0u, 0u, 1u, movie, battle};
                 if (field && parts.size() == 3u) { st.a = parts[0]; st.b = parts[1]; st.c = parts[2]; }
-                else if (movie && parts.size() == 1u) { st.a = parts[0]; }
+                else if ((movie || battle) && parts.size() == 1u) { st.a = parts[0]; }
                 else if (!field && parts.size() >= 1u && parts.size() <= 4u) { st.d = parts.size() > 3u ? parts[3] : 1u; st.a = parts[0]; st.b = parts.size() > 1u ? parts[1] : 0x7Fu; st.c = parts.size() > 2u ? parts[2] : 0u; }
                 else ok = false;
                 if (ok) g_cfg.events.push_back(st);

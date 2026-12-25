@@ -619,9 +619,24 @@ namespace
     extern "C" uint64_t ps2xFrameHistNowUs();               // EeScheduler.cpp (0 unless PS2X_FRAME_HIST / PS2X_STALL_DIAG)
     extern "C" void ps2xFrameHistNoteHash(uint64_t startUs);    // EeScheduler.cpp: time of one content-hash check
     extern "C" void ps2xFrameHistNoteDynamic(uint64_t startUs); // EeScheduler.cpp: time of one dynamic-geometry rebuild
+    // What tells the geometry (or world sector) at a guest address from another one the game put there later, after freeing
+    // the first: the pointers and counts of its arrays and its RpMeshHeader, whose serial number RenderWare never repeats
+    // from one mesh to the next. Without it the first geometry ever drawn from an address was drawn there for ever.
+    constexpr uint32_t kGeometryMeshHeaderOffset = 0x54u;
+    constexpr uint32_t kSectorMeshHeaderOffset = 0x78u;
+    struct MeshSignature
+    {
+        uint32_t w[12] = {};
+        bool operator==(const MeshSignature &o) const { return std::memcmp(w, o.w, sizeof(w)) == 0; }
+    };
     // What the producer remembers about a mesh it already defined to the present layer.
     struct DefinedMeshInfo
     {
+        MeshId baseId = 0u;  // the guest address (and morph target), the key of g_definedMeshes
+        MeshId id = 0u;      // the id it is drawn with: baseId and the number of meshes this address held before it
+        bool live = false;   // false: retired, define it again before drawing
+        uint32_t generation = 0u;
+        MeshSignature signature;
         bool skinned = false;
         uint32_t boneCount = 0u;
         uint32_t usedBones[8]{}; // bit b: some vertex weights bone b
@@ -633,11 +648,13 @@ namespace
         // positions, prelight and UVs from guest memory (the hash covers the first two) instead of decoding again.
         mutable std::shared_ptr<const MeshData> decoded;
     };
-    std::unordered_map<MeshId, DefinedMeshInfo> g_definedMeshes;
+    std::unordered_map<MeshId, DefinedMeshInfo> g_definedMeshes; // entries stay (small, one per address), the meshes do not
+    std::vector<DefinedMeshInfo *> g_definedMeshList;            // the same entries, for the sweep
+    uint64_t g_meshesReplaced = 0u, g_meshesSwept = 0u, g_meshesLive = 0u;
     struct DefinedMeshSlot
     {
         MeshId id = 0u;
-        const DefinedMeshInfo *info = nullptr;
+        DefinedMeshInfo *info = nullptr;
     };
     DefinedMeshSlot g_definedMeshCache[256];
 
@@ -658,6 +675,108 @@ namespace
                     info.usedBones[bone >> 5u] |= 1u << (bone & 31u);
             }
         return info;
+    }
+    void readMeshHeaderSignature(const uint8_t *rdram, uint32_t header, uint32_t *w)
+    {
+        w[0] = header;
+        w[1] = w[2] = 0u;
+        if (header && guestPointer(header, 12u))
+        {
+            readGuest(rdram, header + 4u, w[1]); // number of meshes, serial number
+            readGuest(rdram, header + 8u, w[2]); // indices in all of them
+        }
+    }
+    MeshSignature readMeshSignature(const uint8_t *rdram, MeshId baseId)
+    {
+        MeshSignature s;
+        const auto take = [&](uint32_t slot, uint32_t address) { readGuest(rdram, address, s.w[slot]); };
+        uint32_t header = 0u;
+        if (baseId >> 63u)
+        {
+            const uint32_t sector = static_cast<uint32_t>(baseId);
+            if (!guestPointer(sector, 0x88u))
+                return s;
+            take(0, sector + kSectorTrianglesOffset);
+            take(1, sector + kSectorVerticesOffset);
+            take(2, sector + kSectorNormalsOffset);
+            take(3, sector + kSectorUv0Offset);
+            take(4, sector + kSectorPrelitOffset);
+            take(5, sector + kSectorMaterialBaseOffset);
+            take(6, sector + kSectorNumTrianglesOffset);
+            readGuest(rdram, sector + kSectorMeshHeaderOffset, header);
+        }
+        else
+        {
+            const uint32_t geometry = static_cast<uint32_t>(baseId >> 16u);
+            if (!guestPointer(geometry, 0x60u))
+                return s;
+            take(0, geometry + kGeometryNumTrianglesOffset);
+            take(1, geometry + kGeometryNumVerticesOffset);
+            take(2, geometry + kGeometryNumMorphTargetsOffset);
+            take(3, geometry + kGeometryMatListCountOffset);
+            take(4, geometry + kGeometryTrianglesOffset);
+            take(5, geometry + kGeometryPrelitOffset);
+            take(6, geometry + kGeometryUv0Offset);
+            take(7, geometry + kGeometryMorphTargetsOffset);
+            uint32_t vertices = 0u;
+            if (guestPointer(s.w[7], kMorphSize))
+                readGuest(rdram, s.w[7] + kMorphVerticesOffset, vertices);
+            s.w[8] = vertices;
+            readGuest(rdram, geometry + kGeometryMeshHeaderOffset, header);
+        }
+        readMeshHeaderSignature(rdram, header, s.w + 9);
+        return s;
+    }
+    void retireDefinedMesh(DefinedMeshInfo &info)
+    {
+        p3fes_native_present::retireMesh(info.id);
+        info.live = false;
+        info.decoded.reset();
+        ++info.generation;
+        --g_meshesLive;
+    }
+    // Defines `mesh` as what the address behind baseId holds now.
+    DefinedMeshInfo *defineGuestMesh(const uint8_t *rdram, MeshId baseId, const MeshData &mesh)
+    {
+        const auto [found, fresh] = g_definedMeshes.try_emplace(baseId);
+        DefinedMeshInfo &entry = found->second;
+        const uint32_t generation = entry.generation;
+        entry = describeMesh(mesh);
+        entry.baseId = baseId;
+        entry.generation = generation;
+        entry.id = baseId | (static_cast<MeshId>(generation & 0x3FFFu) << 48u); // bits 62 and 63: transient meshes, sectors
+        entry.live = true;
+        entry.signature = readMeshSignature(rdram, baseId);
+        if (fresh)
+            g_definedMeshList.push_back(&entry);
+        ++g_meshesLive;
+        p3fes_native_present::defineMesh(entry.id, mesh);
+        return &entry;
+    }
+    // A few meshes per frame: the ones whose guest memory holds something else by now are freed even if nothing is ever
+    // drawn from their address again.
+    void sweepDefinedMeshes(const uint8_t *rdram)
+    {
+        static size_t cursor = 0u;
+        for (uint32_t n = 0u; n < 8u && !g_definedMeshList.empty(); ++n)
+        {
+            cursor = cursor + 1u < g_definedMeshList.size() ? cursor + 1u : 0u;
+            DefinedMeshInfo &info = *g_definedMeshList[cursor];
+            if (info.live && !(readMeshSignature(rdram, info.baseId) == info.signature))
+            {
+                retireDefinedMesh(info);
+                ++g_meshesSwept;
+            }
+        }
+        static uint32_t frames = 0u;
+        static uint64_t reported = 0u;
+        if (++frames % 300u == 0u && g_meshesReplaced + g_meshesSwept != reported)
+        {
+            reported = g_meshesReplaced + g_meshesSwept;
+            std::fprintf(stderr, "[p3fes-mesh] live=%llu of %u addresses; freed: %llu replaced by another mesh, %llu swept\n",
+                         static_cast<unsigned long long>(g_meshesLive), static_cast<unsigned>(g_definedMeshList.size()),
+                         static_cast<unsigned long long>(g_meshesReplaced), static_cast<unsigned long long>(g_meshesSwept));
+        }
     }
     // P3FES_DYNAMIC_GEOMETRY=0 turns the tracking off (the cached first decode is drawn forever, as before).
     constexpr uint32_t kDynamicGeometryMaxVertices = 320u;
@@ -2596,6 +2715,7 @@ namespace
         readGuest(rdram, kRwCurrentCamera, g_nativeFrameCameraAddress);
         ++g_nativeFrameNumber;
         g_nativeFrameActive = true;
+        sweepDefinedMeshes(rdram);
         return true;
     }
 
@@ -2892,6 +3012,7 @@ namespace
         uint64_t until = 0u;   // kStaticVolatile: frame number from which it is tried again
         uint64_t lastUse = 0u;
         MeshId meshId = 0u;
+        const DefinedMeshInfo *mesh = nullptr; // the hit needs this mesh to be live and to be meshId still
         Matrix4 model{};
         // The model matrix is not part of the retained state: a frame whose LTM changed (an object that moves while
         // its materials, lights and GS state stay put) refreshes `model` from the 12 LTM lanes and reuses the state.
@@ -3145,7 +3266,10 @@ namespace
     }
 
     // The inspect-equivalent prefix: true when inspectAtomic would succeed and the atomic is renderable.
-    inline bool staticPrefixValid(const uint8_t *rdram, const StaticAtomicEntry &e) { return staticDepsMatch(rdram, e.prefix); }
+    inline bool staticPrefixValid(const uint8_t *rdram, const StaticAtomicEntry &e)
+    {
+        return e.mesh && e.mesh->live && e.mesh->id == e.meshId && staticDepsMatch(rdram, e.prefix);
+    }
 
     // The frame's matrix: not dirty (the guest sync would have to run), and the LTM lanes the model is made of. A
     // moved frame is not a miss: `model` is rebuilt from the lanes, exactly as readRwMatrix does.
@@ -3261,7 +3385,7 @@ namespace
     // Builds the dependency lists and keeps a copy of the record. `lightRec` holds what readNativeLighting read (when
     // the geometry is lit). False: this atomic cannot be cached (the reason is in `why`).
     bool staticBuildRecord(uint8_t *rdram, StaticAtomicEntry &e, const AtomicSummary &summary, MeshId meshId,
-                           const Matrix4 &model, const MeshDrawState &state, const DepRecorder &lightRec, const char *&why)
+                           const DefinedMeshInfo *mesh, const Matrix4 &model, const MeshDrawState &state, const DepRecorder &lightRec, const char *&why)
     {
         why = nullptr;
         if (lightRec.invalid)
@@ -3287,6 +3411,14 @@ namespace
         p.word(rdram, geometry + kGeometryNumMorphTargetsOffset);
         p.word(rdram, geometry + kGeometryTrianglesOffset);
         p.word(rdram, geometry + kGeometryMorphTargetsOffset);
+        {
+            // which mesh it is (see MeshSignature)
+            uint32_t header = 0u;
+            readGuest(rdram, geometry + kGeometryMeshHeaderOffset, header);
+            p.word(rdram, geometry + kGeometryMeshHeaderOffset);
+            if (header && guestPointer(header, 12u))
+                p.word(rdram, header + 4u);
+        }
         if (summary.morphTargets > 0u)
         {
             uint32_t morphData = 0u;
@@ -3463,6 +3595,7 @@ namespace
         staticReadGlobalKey(rdram, e.key);
         e.rasterEpoch = p3fes_native_rasters::epoch();
         e.meshId = meshId;
+        e.mesh = mesh;
         e.model = model;
         e.record = p3fes_native_present::makeRetainedState(state);
         g_static.recordWords += r.full.size() + r.masked.size();
@@ -3945,24 +4078,30 @@ namespace
                 last[0] = hp; last[1] = hc; last[2] = hu;
             }
         }
-        MeshId meshId = 0u;
+        MeshId baseMeshId = 0u;
         const int16_t morph = [&] { int16_t value = 0; readGuest(rdram, atomic + kAtomicCurrentMorphOffset, value); return value; }();
         const uint32_t morphIndex = morph >= 0 && static_cast<uint32_t>(morph) < summary.morphTargets ? static_cast<uint32_t>(morph) : 0u;
-        meshId = (static_cast<MeshId>(summary.geometry) << 16u) | morphIndex;
-        // Direct-mapped front for g_definedMeshes (nodes are stable, nothing is ever erased).
-        DefinedMeshSlot &definedSlot = g_definedMeshCache[((meshId * 0x9E3779B97F4A7C15ull) >> 56) & 255u];
-        const DefinedMeshInfo *definedMesh = definedSlot.info && definedSlot.id == meshId ? definedSlot.info : nullptr;
+        baseMeshId = (static_cast<MeshId>(summary.geometry) << 16u) | morphIndex;
+        // Direct-mapped front for g_definedMeshes (nodes are stable, no entry is ever erased).
+        DefinedMeshSlot &definedSlot = g_definedMeshCache[((baseMeshId * 0x9E3779B97F4A7C15ull) >> 56) & 255u];
+        DefinedMeshInfo *definedMesh = definedSlot.info && definedSlot.id == baseMeshId ? definedSlot.info : nullptr;
         if (!definedMesh)
         {
-            const auto found = g_definedMeshes.find(meshId);
+            const auto found = g_definedMeshes.find(baseMeshId);
             if (found != g_definedMeshes.end())
                 definedMesh = &found->second;
         }
-        if (!definedMesh)
+        if (definedMesh && definedMesh->live && !(readMeshSignature(rdram, baseMeshId) == definedMesh->signature))
+        {
+            // the game freed that geometry and built another one at the same address
+            retireDefinedMesh(*definedMesh);
+            ++g_meshesReplaced;
+        }
+        if (!definedMesh || !definedMesh->live)
         {
             MeshData mesh;
             MeshId decodedId = 0u;
-            if (!decodeNativeMesh(rdram, summary, mesh, decodedId) || decodedId != meshId)
+            if (!decodeNativeMesh(rdram, summary, mesh, decodedId) || decodedId != baseMeshId)
             {
                 if (g_nativeErrors++ < 8u)
                     std::fprintf(stderr, "[p3fes-native] mesh 0x%08X decode failed\n", summary.geometry);
@@ -3981,6 +4120,7 @@ namespace
                     sample.firstMaterialColor = mesh.materials.front().color;
                 if (!mesh.submeshes.empty())
                     sample.firstSubmeshIndexCount = mesh.submeshes.front().indexCount;
+                const MeshId meshId = baseMeshId;
                 g_skinDiagnosticSamples[meshId] = sample;
                 uint32_t invalidBones = 0u, emptyWeights = 0u;
                 float minWeightSum = 4.0f, maxWeightSum = 0.0f;
@@ -4022,13 +4162,13 @@ namespace
                     saved.firstMaterialColor[2], saved.firstMaterialColor[3], saved.submeshCount,
                     saved.firstSubmeshIndexCount);
             }
-            p3fes_native_present::defineMesh(meshId, mesh);
-            definedMesh = &g_definedMeshes.emplace(meshId, describeMesh(mesh)).first->second;
+            definedMesh = defineGuestMesh(rdram, baseMeshId, mesh);
             if (dynamicGeometryEnabled() && !mesh.skinned && summary.vertices <= kDynamicGeometryMaxVertices &&
                 (summary.geometryFlags & kGeometryLightingFlag) == 0u)
                 definedMesh->contentHash = geometryContentHash(rdram, summary.vertexData, summary.prelitData, summary.vertices);
         }
-        definedSlot = {meshId, definedMesh};
+        definedSlot = {baseMeshId, definedMesh};
+        const MeshId meshId = definedMesh->id;
         if (skipStage == 2)
             return true;
         // Geometry the game rewrites in place after it was defined: rebuilt from guest memory at every draw.
@@ -4067,7 +4207,7 @@ namespace
                 else
                 {
                     MeshId dynamicId = 0u;
-                    drawDynamic = decodeNativeMesh(rdram, summary, dynamicMesh, dynamicId) && dynamicId == meshId;
+                    drawDynamic = decodeNativeMesh(rdram, summary, dynamicMesh, dynamicId) && dynamicId == baseMeshId;
                     // Only plain meshes (no second UV set, no skin) can be patched; others keep the full decode.
                     if (patch && drawDynamic && !dynamicMesh.skinned && (summary.geometryFlags & kGeometryTextured2Flag) == 0u)
                         definedMesh->decoded = std::make_shared<const MeshData>(dynamicMesh);
@@ -4411,7 +4551,7 @@ namespace
         if (staticEntry && staticRecord)
         {
             const char *why = nullptr;
-            if (!drawDynamic && staticBuildRecord(rdram, *staticEntry, summary, meshId, model, drawState, staticLightRec, why))
+            if (!drawDynamic && staticBuildRecord(rdram, *staticEntry, summary, meshId, definedMesh, model, drawState, staticLightRec, why))
             {
                 staticEntry->state = kStaticRecorded;
                 ++g_static.recorded;
@@ -4462,9 +4602,16 @@ namespace
         if (!ensureNativeFrame(rdram))
             return false;
         captureNativeDrawCamera(rdram);
-        const MeshId meshId = (1ull << 63u) | sector;
+        const MeshId baseMeshId = (1ull << 63u) | sector;
         MeshDrawState drawState;
-        if (g_definedMeshes.find(meshId) == g_definedMeshes.end())
+        const auto known = g_definedMeshes.find(baseMeshId);
+        DefinedMeshInfo *definedMesh = known != g_definedMeshes.end() ? &known->second : nullptr;
+        if (definedMesh && definedMesh->live && !(readMeshSignature(rdram, baseMeshId) == definedMesh->signature))
+        {
+            retireDefinedMesh(*definedMesh);
+            ++g_meshesReplaced;
+        }
+        if (!definedMesh || !definedMesh->live)
         {
             // An empty leaf sector (no triangles, no geometry pointers) is a legal part of a world: the original
             // default callback (0x499B90) returns without drawing it too. Not a decode failure.
@@ -4474,14 +4621,13 @@ namespace
                 return true;
             MeshData mesh;
             MeshId decodedId = 0u;
-            if (!decodeNativeSector(rdram, sector, mesh, decodedId, drawState) || decodedId != meshId)
+            if (!decodeNativeSector(rdram, sector, mesh, decodedId, drawState) || decodedId != baseMeshId)
             {
                 if (g_nativeErrors++ < 8u)
                     std::fprintf(stderr, "[p3fes-native] sector 0x%08X decode failed\n", sector);
                 return false;
             }
-            p3fes_native_present::defineMesh(meshId, mesh);
-            g_definedMeshes.emplace(meshId, DefinedMeshInfo{});
+            definedMesh = defineGuestMesh(rdram, baseMeshId, mesh);
             if (!g_sectorDiagPrinted.exchange(true, std::memory_order_relaxed))
                 std::fprintf(stderr, "[p3fes-native] first world sector: 0x%08X vertices=%zu triangles=%zu materials=%zu\n",
                              sector, mesh.vertices.size(), mesh.indices.size() / 3u, mesh.materials.size());
@@ -4542,7 +4688,7 @@ namespace
         }
         readNativeGlobalMeshState(rdram, drawState);
         readNativeLighting(rdram, true, sector, drawState);
-        p3fes_native_present::drawMesh(meshId, p3fes::native_renderer::kIdentityMatrix, std::move(drawState));
+        p3fes_native_present::drawMesh(definedMesh->id, p3fes::native_renderer::kIdentityMatrix, std::move(drawState));
         return true;
     }
 

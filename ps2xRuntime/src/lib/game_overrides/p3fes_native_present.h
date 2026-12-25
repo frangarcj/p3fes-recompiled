@@ -68,6 +68,9 @@ bool inTextureTarget();
 // Widescreen mode of the host renderer (see Renderer::setWidescreen).
 void setWidescreen(int mode);
 void defineMesh(nr::MeshId id, const nr::MeshData &mesh);
+// The mesh is not drawn any more after the frame being recorded: once the host has rendered that frame (or a later
+// one) the GPU copy and the definition are freed. The id must not be defined again.
+void retireMesh(nr::MeshId id);
 void defineTexture(const nr::TextureData &texture, uint64_t revision);
 // Marks the texture `name` as the display frame buffer itself (a camera raster at GS address 0): before the first draw that
 // samples it in a frame the host copies the picture drawn so far into it (Renderer::snapshotFramebuffer into a

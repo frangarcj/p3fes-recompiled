@@ -368,6 +368,11 @@ uint64_t g_cameraEpoch = 1; // see cameraEpoch()
 uint64_t g_screenEpoch = 1; // see screenEpoch()
 float g_targetWidth = 0.0f, g_targetHeight = 0.0f;
 uint64_t g_sequence = 0;
+// retireMesh(): meshes waiting for the host to pass the last frame that may draw them, then (ids only) for the producer
+// to drop their definitions, which only it writes. Both under g_mutex.
+struct RetiredMesh { MeshId id; uint64_t sequence; };
+std::vector<RetiredMesh> g_retiredMeshes;
+std::vector<MeshId> g_releasedMeshes;
 uint32_t g_producerEpoch = 0;
 size_t g_lastFrameDrawCount = 0;
 std::unordered_map<std::string, TextureEntry> g_textureDefinitions;
@@ -397,7 +402,7 @@ bool g_stockLent = false;
 bool g_stockClearPending = false;
 // Direct-mapped MeshId -> material count of its definition, so a draw does not walk g_meshDefinitions
 // (hash, bucket, node, vector header: four dependent loads) just to learn there is nothing to retain.
-// Definitions are never replaced or erased while the producer state lives; syncProducer clears it.
+// Definitions are never replaced (a new mesh has a new id); dropReleasedMeshes and syncProducer clear the slots.
 struct MaterialCountSlot
 {
     MeshId id = 0;
@@ -866,6 +871,35 @@ p3fes_frame_trace::DrawInfo drawInfo(const Frame &frame, const Draw &draw, uint3
     return info;
 }
 #endif
+
+// After the frame `sequence` was rendered: frees the GPU copies of the meshes no later frame draws.
+void collectRetiredMeshes(uint64_t sequence)
+{
+    constexpr size_t kMaxPerFrame = 64u; // a scene change retires hundreds: spread them
+    static std::vector<MeshId> ids;
+    ids.clear();
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        size_t kept = 0u;
+        for (const RetiredMesh &mesh : g_retiredMeshes)
+        {
+            if (mesh.sequence <= sequence && ids.size() < kMaxPerFrame)
+            {
+                ids.push_back(mesh.id);
+                g_releasedMeshes.push_back(mesh.id);
+            }
+            else
+                g_retiredMeshes[kept++] = mesh;
+        }
+        g_retiredMeshes.resize(kept);
+    }
+    for (const MeshId id : ids)
+    {
+        if (g_uploaded.erase(id) != 0u && g_renderer)
+            g_renderer->removeMesh(id);
+        g_cullBoxes.erase(id);
+    }
+}
 
 void collectRetiredTextures()
 {
@@ -1436,6 +1470,8 @@ void dropStockDrawState()
     finishLentState();
 }
 
+namespace { void dropReleasedMeshes(); }
+
 void beginFrame(const Camera &camera, ClearColor clear)
 {
     if (!active())
@@ -1455,6 +1491,7 @@ void beginFrame(const Camera &camera, ClearColor clear)
         }
     }
     g_retiredEntryNames.clear();
+    dropReleasedMeshes();
     // Reuse the drawn states the host handed back: one lock per frame, none per draw.
     if (g_stateStock.size() < 64)
     {
@@ -1664,6 +1701,45 @@ void defineMesh(MeshId id, const MeshData &mesh)
     auto shared = std::make_shared<const MeshData>(mesh);
     ProducerLock lock;
     g_meshDefinitions.try_emplace(id, std::move(shared));
+}
+
+void retireMesh(MeshId id)
+{
+    if (!active())
+        return;
+    syncProducer();
+    if (g_meshDefinitions.find(id) == g_meshDefinitions.end())
+        return;
+    ProducerLock lock;
+    g_retiredMeshes.push_back({id, g_sequence});
+}
+
+namespace
+{
+// Producer side of retireMesh: drops the definitions of the meshes the host has let go.
+void dropReleasedMeshes()
+{
+    std::vector<std::shared_ptr<const MeshData>> dead; // freed after the lock
+    {
+        ProducerLock lock;
+        if (g_releasedMeshes.empty())
+            return;
+        dead.reserve(g_releasedMeshes.size());
+        for (const MeshId id : g_releasedMeshes)
+        {
+            const auto found = g_meshDefinitions.find(id);
+            if (found != g_meshDefinitions.end())
+            {
+                dead.push_back(std::move(found->second));
+                g_meshDefinitions.erase(found);
+            }
+            MaterialCountSlot &slot = g_materialCountCache[((id * 0x9E3779B97F4A7C15ull) >> 56) & 255u];
+            if (slot.valid && slot.id == id)
+                slot = {};
+        }
+        g_releasedMeshes.clear();
+    }
+}
 }
 
 namespace
@@ -3318,6 +3394,7 @@ bool renderHostFrame(void (*overlay)())
             recycled.push_back(std::move(transient->state));
         }
     ScreenArena spareArena = std::move(g_hostFrame->screen);
+    const uint64_t renderedSequence = g_hostFrame->sequence;
     g_hostFrame.reset();
     if (spareArena.vertices.capacity)
     {
@@ -3347,6 +3424,7 @@ bool renderHostFrame(void (*overlay)())
                     g_statePool.push_back(std::move(state));
     }
     recycled.clear();
+    collectRetiredMeshes(renderedSequence);
     collectRetiredTextures();
     lap(g_timing.post);
     if (timing)

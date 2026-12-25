@@ -11,6 +11,8 @@ namespace present = p3fes_native_present;
 namespace {
 struct Observations {
     unsigned uploads = 0, draws = 0, deletes = 0;
+    std::unordered_map<nr::MeshId, size_t> meshes; // id -> vertices
+    std::vector<nr::MeshId> drawnMeshes;
     unsigned begins = 0, cameraChanges = 0, clears = 0, ends = 0;
     std::vector<nr::Camera> cameras;
     std::unordered_map<std::string, unsigned> colors;
@@ -22,6 +24,10 @@ public:
     void close() override { observed.colors.clear(); }
     bool shouldClose() const override { return false; }
     void setTargetFps(int) override {}
+    void beginTextureTarget(std::string_view, int, int) override {}
+    void endTextureTarget() override {}
+    void setWidescreen(int) override {}
+    void setScreenPlacement(ScreenPlacement) override {}
     bool uploadTexture(const nr::TextureData &texture, std::string &) override {
         ++observed.uploads;
         observed.colors[texture.name] = texture.rgba.front();
@@ -30,8 +36,11 @@ public:
     void removeTexture(std::string_view name) override {
         observed.deletes += observed.colors.erase(std::string(name));
     }
-    bool uploadMesh(nr::MeshId, const nr::MeshData &, std::string &) override { return true; }
-    void removeMesh(nr::MeshId) override {}
+    bool uploadMesh(nr::MeshId id, const nr::MeshData &mesh, std::string &) override {
+        observed.meshes[id] = mesh.vertices.size();
+        return true;
+    }
+    void removeMesh(nr::MeshId id) override { observed.meshes.erase(id); }
     void beginFrame(const nr::Camera &camera, nr::ClearColor) override {
         ++observed.begins;
         observed.cameras.push_back(camera);
@@ -41,7 +50,9 @@ public:
         observed.cameras.push_back(camera);
     }
     void clear(nr::ClearColor, bool, bool) override { ++observed.clears; }
-    void drawMesh(nr::MeshId, const nr::Matrix4 &, const nr::MeshDrawState &state) override {
+    void drawMesh(nr::MeshId id, const nr::Matrix4 &, const nr::MeshDrawState &state) override {
+        assert(observed.meshes.contains(id));
+        observed.drawnMeshes.push_back(id);
         for (const auto &name : state.materialTextures) assert(observed.colors.contains(name));
         ++observed.draws;
     }
@@ -131,6 +142,30 @@ int main() {
     assert(observed.cameras.size() == camerasBefore + 2);
     assert(observed.cameras[camerasBefore] == firstCamera);
     assert(observed.cameras[camerasBefore + 1] == secondCamera);
+
+    // A retired mesh is drawn by the frames that recorded it, then freed; the mesh that takes its address has another id.
+    nr::MeshData three, five;
+    three.vertices.resize(3);
+    five.vertices.resize(5);
+    present::defineMesh(100, three);
+    present::beginFrame({});
+    present::drawMesh(100, nr::kIdentityMatrix);
+    present::retireMesh(100);
+    present::defineMesh(101, five);
+    present::drawMesh(101, nr::kIdentityMatrix);
+    present::endFrame();
+    observed.drawnMeshes.clear();
+    assert(present::renderHostFrame());
+    assert((observed.drawnMeshes == std::vector<nr::MeshId>{100, 101}));
+    assert(!observed.meshes.contains(100) && observed.meshes.at(101) == 5);
+    // Retired while a frame that draws it still waits for the host: kept until that one is through.
+    present::beginFrame({});
+    present::drawMesh(101, nr::kIdentityMatrix);
+    present::endFrame();
+    present::retireMesh(101);
+    assert(observed.meshes.contains(101));
+    assert(present::renderHostFrame());
+    assert(!observed.meshes.contains(101));
     present::shutdownHost();
     assert(observed.colors.empty());
 }
