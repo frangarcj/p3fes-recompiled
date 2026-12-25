@@ -636,7 +636,7 @@ PS2Runtime::PS2Runtime()
 {
     m_iopHost = std::make_unique<PS2IopHostAdapter>(*this);
     m_iopSubsystem = std::make_unique<ps2x::iop::IopSubsystem>(*m_iopHost);
-    // PS2X_IOP_THREAD=1: the IOP runs on its own thread (ps2_iop_host.cpp); otherwise this stays inert.
+    // The IOP on its own thread: default on the Vita, PS2X_IOP_THREAD=0/1 elsewhere (ps2_iop_host.cpp).
     m_iopHost->configureIopThread([this](uint64_t eeCycles)
                                   { m_iopSubsystem->runEeCycles(eeCycles); });
 

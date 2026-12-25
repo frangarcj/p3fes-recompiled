@@ -1248,8 +1248,15 @@ void PS2IopHostAdapter::queueDeferred(uint32_t kind, uint32_t a, uint32_t b, con
 
 void PS2IopHostAdapter::configureIopThread(std::function<void(uint64_t)> run)
 {
+    // On by default on the Vita: with the game's own sound drivers the IOP took ~26 % of the game thread there, and the
+    // busy scenes (4/9 awakening, battles) fell to 23-29 fps; on another core they hold 28-32. PS2X_IOP_THREAD=0 undoes it.
+#if defined(PLATFORM_VITA)
+    constexpr bool byDefault = true;
+#else
+    constexpr bool byDefault = false;
+#endif
     const char *value = std::getenv("PS2X_IOP_THREAD");
-    if (!value || value[0] != '1')
+    if (value && value[0] ? value[0] != '1' : !byDefault)
         return;
     m_iopThread = std::make_unique<IopThread>(*this, std::move(run));
     g_frameCounterOwner.store(this, std::memory_order_release);
