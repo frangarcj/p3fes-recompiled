@@ -18,6 +18,8 @@
 #   --vitasdk DIR         VitaSDK root, default $VITASDK or /usr/local/vitasdk [VITASDK]
 #   --vitagl-dir DIR      vitaGL source tree with libvitaGL.a already built (passed as PS2X_VITA_VITAGL_DIR).
 #                         Default: the copy installed in the VitaSDK [P3FES_VITAGL_DIR]
+#   --ps2core DIR         sources of ps2core: the game's code is written by its whole-program optimiser
+#                         (p3fes/scripts/opt), which needs python3. Default: ordinary code [PS2CORE]
 #   --out DIR             output directory, default dist/ in the repository root [P3FES_DIST]
 #   --work DIR            scratch directory (host build, Vita build, recompiler output) [P3FES_WORK]
 #   --jobs N              parallel jobs, default: number of CPUs [P3FES_JOBS]
@@ -40,6 +42,7 @@ elf=${P3FES_ELF:-}
 version=${P3FES_VERSION:-v0.0.0-dev}
 vitasdk=${VITASDK:-/usr/local/vitasdk}
 vitagl_dir=${P3FES_VITAGL_DIR:-}
+ps2core=${PS2CORE:-}
 out=${P3FES_DIST:-$root/dist}
 work=${P3FES_WORK:-}
 jobs=${P3FES_JOBS:-}
@@ -64,6 +67,7 @@ while [ $# -gt 0 ]; do
         --version) version=${2:?--version needs a value}; shift 2 ;;
         --vitasdk) vitasdk=${2:?--vitasdk needs a value}; shift 2 ;;
         --vitagl-dir) vitagl_dir=${2:?--vitagl-dir needs a value}; shift 2 ;;
+        --ps2core) ps2core=${2:?--ps2core needs a value}; shift 2 ;;
         --out) out=${2:?--out needs a value}; shift 2 ;;
         --work) work=${2:?--work needs a value}; shift 2 ;;
         --jobs) jobs=${2:?--jobs needs a value}; shift 2 ;;
@@ -191,6 +195,14 @@ fi
 log "ELF SHA-1 verified"
 
 for t in cmake ninja unzip; do need_tool "$t"; done
+if [ -n "$ps2core" ]; then
+    need_tool python3
+    [ -f "$ps2core/recomp/opt.py" ] && [ -f "$ps2core/tools/fnmap.py" ] || die "$ps2core does not hold ps2core"
+    ps2core=$(cd "$ps2core" && pwd)
+    log "game code: optimised (ps2core $(git -C "$ps2core" rev-parse --short HEAD 2>/dev/null || echo unknown))"
+else
+    log "game code: ordinary, not optimised (no --ps2core)"
+fi
 [ -f "$root/p3fes/p3fes.toml" ] && [ -f "$root/p3fes/p3fes_map.csv" ] || die "p3fes/p3fes.toml or p3fes_map.csv missing in $root"
 
 [ -x "$vitasdk/bin/arm-vita-eabi-gcc" ] || die "VitaSDK not found at $vitasdk (set VITASDK or --vitasdk)"
@@ -217,10 +229,12 @@ work=$(cd "$work" && pwd)
 host_build=$work/host
 vita_build=$work/vita
 recomp_dir=$work/recomp
+opt_dir=$work/opt
 log "work directory: $work"
 
 cleanup() {
     rm -rf "$recomp_dir"
+    [ "$clean_generated" != 1 ] || rm -rf "$opt_dir"
     if [ "$clean_generated" = 1 ]; then
         log "removing generated sources from the tree"
         find "$root/ps2xRuntime/src/runner" -mindepth 1 -delete 2>/dev/null || true
@@ -249,9 +263,10 @@ rm -rf "$recomp_dir"
 mkdir -p "$recomp_dir"
 cp "$root/p3fes/p3fes.toml" "$root/p3fes/p3fes_map.csv" "$recomp_dir/"
 cp "$elf" "$recomp_dir/SLUS_216.21"
-( cd "$recomp_dir" && "$recomp_bin" p3fes.toml ) >"$work/recompile.log" 2>&1 \
+recomp_env=(env -u PS2RECOMP_EE_STACKS)
+[ -z "$ps2core" ] || recomp_env=(env PS2RECOMP_EE_STACKS=1)     # the optimiser works on this kind of code
+( cd "$recomp_dir" && "${recomp_env[@]}" "$recomp_bin" p3fes.toml ) >"$work/recompile.log" 2>&1 \
     || { tail -n 5 "$work/recompile.log" >&2; die "recompilation failed (log: $work/recompile.log)"; }
-rm -f "$recomp_dir/SLUS_216.21"
 gen=$recomp_dir/output
 for h in ps2_recompiled_functions.h ps2_recompiled_stubs.h register_functions.cpp; do
     [ -s "$gen/$h" ] || die "recompiler did not produce $h"
@@ -259,6 +274,24 @@ done
 n_cpp=$(find "$gen" -maxdepth 1 -name '*.cpp' | wc -l | tr -d ' ')
 [ "$n_cpp" -gt 10000 ] || die "recompiler produced only $n_cpp .cpp files (expected ~14600)"
 log "recompiler produced $n_cpp .cpp files"
+
+if [ -n "$ps2core" ]; then
+    log "optimising the whole game (a few minutes)"
+    rm -rf "$opt_dir"
+    mkdir -p "$opt_dir"
+    # the reports go to files: they are about the game's code and the CI log is public
+    ( export PS2CORE="$ps2core" PYTHONDONTWRITEBYTECODE=1
+      python3 "$root/p3fes/scripts/opt/prepare.py" "$recomp_dir/SLUS_216.21" "$recomp_dir/game" &&
+      python3 "$root/p3fes/scripts/opt/p3fes_opt.py" --all --files 96 --elf "$recomp_dir/game/p3.elf" \
+          --map "$recomp_dir/game/functions.csv" --code "$gen" --out "$opt_dir" ) >"$work/optimise.log" 2>&1 \
+        || { tail -n 3 "$work/optimise.log" | cut -c1-200 >&2; die "optimiser failed (log: $work/optimise.log)"; }
+    n_opt=$(wc -l < "$opt_dir/replaced.txt" | tr -d ' ')
+    [ "$n_opt" -gt 10000 ] || die "optimiser replaced only $n_opt files (expected ~13900)"
+    # the same fingerprint on two machines means the same code
+    find "$opt_dir" -type f | LC_ALL=C sort | while IFS= read -r f; do sha256_of "$f"; done > "$work/optimised.sha256"
+    log "optimised, $n_opt files replaced, fingerprint $(sha256_of "$work/optimised.sha256" | cut -c1-16)"
+fi
+rm -rf "$recomp_dir/SLUS_216.21" "$recomp_dir/game"
 
 # ---------------------------------------------------------------------------------------------------------------------
 # 3. Install the generated files into this tree (both locations are gitignored)
@@ -295,6 +328,7 @@ cmake_args=(
     -DPS2X_VITA_VERSION="$app_ver"
     -DPS2X_ENABLE_SCCACHE=OFF
 )
+[ -z "$ps2core" ] || cmake_args+=(-DPS2X_EE_STACK_CODE=ON -DPS2X_OPT_DIR="$opt_dir")
 [ -z "$vitagl_dir" ] || cmake_args+=(-DPS2X_VITA_VITAGL_DIR="$vitagl_dir")
 if command -v ccache >/dev/null 2>&1 && [ "${P3FES_NO_CCACHE:-0}" != 1 ]; then
     log "using ccache"

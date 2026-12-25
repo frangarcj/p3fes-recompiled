@@ -459,10 +459,13 @@ def constants_in_sources():
     found = {}
     for top in ("ps2xRuntime/src", "ps2xRuntime/include", "ps2xRuntime/platform", "ps2xIOP"):
         for f in glob.glob(os.path.join(ROOT, top, "**", "*.*"), recursive=True):
-            if "/runner/" in f or "recompiled" in f or not f.endswith((".cpp", ".h", ".inl", ".inc", ".c")):
+            rel = os.path.relpath(f, ROOT)      # GitHub's machines build under /home/runner
+            if "/runner/" in rel or "recompiled" in rel or not f.endswith((".cpp", ".h", ".inl", ".inc", ".c")):
                 continue
             for m in re.findall(r"\b0x0*([1-5][0-9a-fA-F]{5})[uU]?\b", open(f, errors="replace").read()):
                 found.setdefault(int(m, 16), set()).add(os.path.basename(f))
+    if not found:
+        sys.exit("no guest addresses found in the runtime's sources: the game would run without its native code")
     return found
 
 

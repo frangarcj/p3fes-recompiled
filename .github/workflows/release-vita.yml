@@ -5,8 +5,11 @@ name: Release PS Vita beta
 #
 # Secrets and variables (Settings -> Secrets and variables -> Actions) of the repository that publishes the releases;
 # the jobs are skipped where P3FES_INPUTS_REPO is not set, so other forks do not run them:
-#   secret   P3FES_INPUTS_TOKEN  fine-grained PAT, only the private inputs repository, permission "Contents: Read"
+#   secret   P3FES_INPUTS_DEPLOY_KEY  private half of a read-only deploy key of the private inputs repository
 #   variable P3FES_INPUTS_REPO   owner/name of the private repository holding SLUS_216.21 at its root
+#   secret   PS2CORE_DEPLOY_KEY  private half of a read-only deploy key of the ps2core repository
+#   variable PS2CORE_REPO        owner/name of the ps2core repository (optimiser of the game's code). Not set: the VPK
+#                                is built with the ordinary, slower code
 #
 # The ELF, the generated C++ and the objects of the build never become workflow artifacts. The only artifact is the
 # final dist/ (VPK + SHA256SUMS + release notes), which is also what the release publishes.
@@ -25,6 +28,11 @@ on:
         description: 'Release tag to build and publish, e.g. v0.1.0 or v0.1.0-beta.2 (created on the selected commit if missing)'
         required: true
         type: string
+      publish:
+        description: 'Publish the release (off: only build; the VPK stays 3 days as an artifact of the run)'
+        required: true
+        type: boolean
+        default: true
 
 permissions: {}
 
@@ -53,6 +61,8 @@ env:
   VITAGL_FLAGS: >-
     NO_SPLASHSCREEN=1 NO_TEX_COMBINER=1 HAVE_SHARK_LOG=1 USE_SCRATCH_MEMORY=1 LOG_ERRORS=1
     SHARED_RENDERTARGETS=2 DRAW_SPEEDHACK=2 PRIMITIVES_SPEEDHACK=1 INDICES_DRAW_SPEEDHACK=1
+  # --- ps2core: the optimiser that writes the game's code (p3fes/scripts/opt). Beta 3 was made with this commit. ---
+  PS2CORE_COMMIT: 18b0a5086452afb025fa3117203459071d8dd60e
   # Bump when the setup steps below change in a way the pins above do not capture (invalidates the toolchain cache).
   DEPS_REV: r1
 
@@ -120,6 +130,16 @@ jobs:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+
+      - name: Check out ps2core
+        if: vars.PS2CORE_REPO != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ vars.PS2CORE_REPO }}
+          ref: ${{ env.PS2CORE_COMMIT }}
+          ssh-key: ${{ secrets.PS2CORE_DEPLOY_KEY }}
+          path: .ps2core
           persist-credentials: false
 
       - name: Free disk space and install build tools
@@ -220,21 +240,21 @@ jobs:
       # The game executable: never echoed, never cached, never uploaded
       # ---------------------------------------------------------------------------------------------------------
       - name: Fetch SLUS_216.21 from the private inputs repository
-        env:
-          INPUTS_TOKEN: ${{ secrets.P3FES_INPUTS_TOKEN }}
-          INPUTS_REPO: ${{ vars.P3FES_INPUTS_REPO }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ vars.P3FES_INPUTS_REPO }}
+          ssh-key: ${{ secrets.P3FES_INPUTS_DEPLOY_KEY }}
+          path: .p3fes-inputs
+          persist-credentials: false
+
+      - name: Check SLUS_216.21
         run: |
-          set +x
-          [ -n "$INPUTS_TOKEN" ] || { echo "::error::secret P3FES_INPUTS_TOKEN is not set"; exit 1; }
+          set -euo pipefail
           dir="$RUNNER_TEMP/p3fes-inputs"
           mkdir -p "$dir"
           chmod 700 "$dir"
-          curl -fsSL --retry 3 -o "$dir/SLUS_216.21" \
-            -H "Authorization: Bearer $INPUTS_TOKEN" \
-            -H "Accept: application/vnd.github.raw+json" \
-            -H "X-GitHub-Api-Version: 2022-11-28" \
-            "https://api.github.com/repos/$INPUTS_REPO/contents/SLUS_216.21" \
-            || { echo "::error::could not fetch SLUS_216.21 from the inputs repository"; rm -rf "$dir"; exit 1; }
+          mv .p3fes-inputs/SLUS_216.21 "$dir/"
+          rm -rf .p3fes-inputs
           got=$(sha1sum "$dir/SLUS_216.21" | cut -d' ' -f1)
           if [ "$got" != 3929cd7c02be944f25ec6b924e5f1eab9bc5e9cb ]; then
             echo "::error::SLUS_216.21 has an unexpected SHA-1 ($got)"; rm -rf "$dir"; exit 1
@@ -257,6 +277,7 @@ jobs:
         id: build
         env:
           TAG: ${{ steps.tag.outputs.tag }}
+          PS2CORE: ${{ vars.PS2CORE_REPO != '' && format('{0}/.ps2core', github.workspace) || '' }}
         run: |
           set -euo pipefail
           ccache --zero-stats
@@ -281,7 +302,8 @@ jobs:
       - name: Remove the game executable and generated sources
         if: always()
         run: |
-          rm -rf "$RUNNER_TEMP/p3fes-inputs" "$RUNNER_TEMP/p3fes-work"
+          rm -rf "$RUNNER_TEMP/p3fes-inputs" "$RUNNER_TEMP/p3fes-work" "$GITHUB_WORKSPACE/.ps2core" \
+            "$GITHUB_WORKSPACE/.p3fes-inputs"
           find ps2xRuntime/src/runner -mindepth 1 -delete 2>/dev/null || true
           rm -f ps2xRuntime/include/ps2_recompiled_functions.h ps2xRuntime/include/ps2_recompiled_stubs.h
 
@@ -296,7 +318,7 @@ jobs:
   publish:
     name: Publish prerelease
     needs: build
-    if: vars.P3FES_INPUTS_REPO != ''
+    if: vars.P3FES_INPUTS_REPO != '' && (github.event_name == 'push' || inputs.publish)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
