@@ -17,7 +17,7 @@ Build: `@COMMIT@`, Vita app version `@APP_VER@`, @DATE@.
 version crashes or runs worse for you, please report it and install beta 2 again: your saves and data stay in place.
 Make a copy of `ux0:data/p3fes/memcards/` before you update.
 
-Two players reported a crash after the first Persona awakening in beta 2. We could not reproduce it, so it may still
+A crash right after the first Persona awakening was reported in beta 2. It could not be reproduced, so it may still
 happen: if it does, please send `runtime.log`.
 
 ### Gameplay controls
